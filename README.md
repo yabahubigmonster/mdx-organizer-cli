@@ -4,7 +4,7 @@
 
 本地 Python 命令行整理工具，同时以 Agent 技能包（`mdx-organizer`）分发：通过 OpenList HTTP API 识别云盘视频番号、去重并归档。每条命令执行一遍就退出——不常驻后台、不需要另装数据库服务，只用设备自带的 Python 3.10+ 标准库和随包内置的 `ffprobe`。
 
-文档导航：日常用法看本页；完整规则见 [`docs/整理流程规范.md`](docs/整理流程规范.md)；「文件夹 → 版本」规则与整理后保留文件夹的用法见 [`docs/文件夹版本规则说明.md`](docs/文件夹版本规则说明.md)；每次命令结束自动输出的「任务总结报告」与 agent 汇报硬规则见 [`docs/任务总结报告规范.md`](docs/任务总结报告规范.md)；配置字段、令牌安全、TgtoDrive 钩子、扫描快照与开发维护细节见 [`docs/维护与安全参考.md`](docs/维护与安全参考.md)。
+文档导航：日常用法看本页；完整规则见 [`docs/整理流程规范.md`](docs/整理流程规范.md)；「文件夹 → 版本」规则与整理后保留文件夹的用法见 [`docs/文件夹版本规则说明.md`](docs/文件夹版本规则说明.md)；每次命令结束自动输出的「任务总结报告」与 agent 汇报硬规则见 [`docs/任务总结报告规范.md`](docs/任务总结报告规范.md)；配置字段、令牌安全、扫描快照与开发维护细节见 [`docs/维护与安全参考.md`](docs/维护与安全参考.md)。
 
 ## 三步上手
 
@@ -34,7 +34,7 @@ python mdx_tool.py organize
 - 已整理目录：归档成功的视频按分类落在 `dest_root` 下；
 - 识别失败：带 `[失败-原因] ` 前缀的文件（配置了 `failed_root` 则迁入该目录，否则留在原地）；
 - 本次报告：`runs/<时间戳>/report.md`（`organize` 结束时也会输出最终报告）；
-- 任务总结：任务类命令（`organize`/`plan`/`apply`/`repair`/`doctor`/`audit`/`prune-small`/`history-import`/`history-rebuild`）结束都会在 stdout 末尾输出固定格式的【任务总结报告】块（`--json` 模式不打印块），并写同目录的 `summary.json` / `summary.md`（无自带运行目录的命令写到 `<runs_dir>/_summaries/`，仅保留最近 100 个文件）；轻量命令（`status`/`history`/`parse`/`privacy`/`folder-rule`/`config-*`/`tgto-groups`）成功时不输出块也不写摘要，失败时照常输出，详见 [`docs/任务总结报告规范.md`](docs/任务总结报告规范.md)；
+- 任务总结：任务类命令（`organize`/`plan`/`apply`/`repair`/`doctor`/`audit`/`prune-small`/`history-import`/`history-rebuild`）结束都会在 stdout 末尾输出固定格式的【任务总结报告】块（`--json` 模式不打印块），并写同目录的 `summary.json` / `summary.md`（无自带运行目录的命令写到 `<runs_dir>/_summaries/`，仅保留最近 100 个文件）；轻量命令（`status`/`history`/`parse`/`privacy`/`folder-rule`/`config-*` 等）成功时不输出块也不写摘要，失败时照常输出，详见 [`docs/任务总结报告规范.md`](docs/任务总结报告规范.md)；
 - 历史库：`python mdx_tool.py history` 查看已归档记录。
 
 ## 它怎么工作
@@ -59,8 +59,6 @@ python mdx_tool.py organize
 | `parse` | 离线解析文件名，查看分类与目标名 |
 | `privacy` | 开启/关闭持久隐私模式（只影响输出） |
 | `folder-rule` | 管理"文件夹 → 版本"规则（`list` / `add` / `remove`；版本强制覆盖指定文件夹及其全部子目录内的文件，整理后仅指定的文件夹本身保留不删除、其空子文件夹按普通空目录清理；规则按相对路径隔离、不误伤同名嵌套目录，详见使用说明） |
-| `tgto-groups` | 只读查询 TgtoDrive 手动同步组（用于选择 `tgto_group_id`；不建组不改组）（过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代） |
-| `config-tgto` | 非交互更新 TgtoDrive 钩子配置（开关/地址/令牌/同步组 ID；不改 OpenList 令牌与目录）（过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代） |
 | `config-threshold` | 持久设置/关闭可选低阈值剔除：`--below-gib <GiB>` 或 `--off` 二选一（只改 `threshold_bytes` 一个字段，其他字段不动，保存前自动备份） |
 | `selftest` | 离线自测（1734 项，不联网、不改云盘） |
 
@@ -84,9 +82,8 @@ python mdx_tool.py organize
 - 令牌加密保存不写明文；日志、报告、错误信息不输出令牌。
 - 隐私模式只影响终端/报告输出，本地运行目录明细仍完整保留。
 - 历史库、报告与规格缓存都在本机，不写入云盘。
-- TgtoDrive 同步钩子默认关闭，只做一件事：触发用户指定同步组的立即同步；**CLI 不创建/修改同步组**，需先在 TgtoDrive「手动 STRM 同步」手动建好组，再用 `tgto-groups` 查到组 ID 并填入 `tgto_group_id`（字段与触发规则见参考文档）。该钩子为过渡功能，已冻结，不再新增功能，后续由 TgtoDrive 通用「STRM 变更守卫」插件替代。
 - 运行目录下的 `apply.lock` / `repair.lock` 为进程锁临时文件：`release()` 时自动删除（正常结束、异常或中断均会清理）；Windows 上若删除瞬间恰有其它进程打开同名锁文件，可能残留 0 字节文件，可忽略或手动删除，不代表占用中（真正占用时进程会报未获取到进程锁）。
-- CLI 只提供整理与「触发指定同步组立即同步」等子命令；不要把 OpenList / TgtoDrive 的 API 令牌交给能直接调 API 的 agent（两者都是全权限凭据，绕过 CLI 就无法约束）。
+- CLI 只提供整理与查询等子命令；不要把 OpenList 的 API 令牌交给能直接调 API 的 agent（全权限凭据，绕过 CLI 就无法约束）。
 
 ## 环境与数据位置
 
@@ -99,7 +96,7 @@ python mdx_tool.py organize
 - [`docs/整理流程规范.md`](docs/整理流程规范.md)：首次配置、目录锁定、日常一条龙、失败前缀、报告与历史库规则。
 - [`docs/任务总结报告规范.md`](docs/任务总结报告规范.md)：每次命令结束自动输出的【任务总结报告】机制、终端块与 `summary.json`/`summary.md` 格式、落盘位置、退出码映射、隐私模式与 `selftest` 例外，以及 agent 汇报硬规则与模板。
 - [`docs/文件夹版本规则说明.md`](docs/文件夹版本规则说明.md)：把待整理目录里指定文件夹及其子目录内的文件统一强制为某版本（`folder-rule` 命令）、整理后被指定的文件夹本身保留不删除（子目录文件仍强制版本、空子目录按普通空目录清理），以及路径隔离与重名情况的用法与注意事项。
-- [`docs/维护与安全参考.md`](docs/维护与安全参考.md)：完整配置字段（含 `threshold_bytes` 默认 0 与固定广告常量）、`config-threshold` / `prune-small` 等命令行为、令牌与配置安全、隐私边界、TgtoDrive 钩子、`history-rebuild` 快照、故障排查、开发与打包约定。
+- [`docs/维护与安全参考.md`](docs/维护与安全参考.md)：完整配置字段（含 `threshold_bytes` 默认 0 与固定广告常量）、`config-threshold` / `prune-small` 等命令行为、令牌与配置安全、隐私边界、`history-rebuild` 快照、故障排查、开发与打包约定。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md)：开发检查与提交前隐私检查。
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)：第三方来源、许可与分发注意事项；内置 ffprobe 构建见 `tools/ffprobe/BUILD.md`。
 

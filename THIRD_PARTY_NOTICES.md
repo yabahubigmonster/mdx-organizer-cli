@@ -17,7 +17,7 @@
 
 - 项目：FFmpeg（<https://ffmpeg.org/>）
 - 本项目可选用内置极简静态 `ffprobe`：基于 FFmpeg 8.1.2 构建的 Windows x64 `tools/ffprobe/ffprobe.exe` 与 Linux x86_64 `tools/ffprobe/ffprobe`（仅启用封装解析、字幕流元数据与本地 HTTP Range 相关能力，禁用编解码器与滤镜；构建配置未启用 `--enable-gpl`）。
-- FFmpeg 为 LGPL/GPL 许可项目（当前极简构建按 LGPL 2.1+ 发布）；本项目的 `tools/` 目录不包含 FFmpeg 源码。正式公开发布前，应随二进制一并附上对应的 FFmpeg 许可证文本与源码获取方式，或改为要求用户安装系统 `ffprobe`。
+- 当前极简构建未启用 `--enable-gpl`，按 LGPL 2.1+ 发布。发布包随附上游许可证全文 `LICENSES/FFmpeg-LGPL-2.1.txt`；对应源码为 FFmpeg 8.1.2（<https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz>），完整构建参数与对上游 `configure` 的一处链接参数调整见 `tools/ffprobe/BUILD.md`，可按该说明重新构建并替换内置 `ffprobe`。本项目的 `tools/` 目录不包含 FFmpeg 源码。
 - `ffprobe_path` 配置为 `"auto"` 时优先使用系统 PATH 中通过校验的 `ffprobe`，系统候选缺失或校验失败时再回退到项目内置二进制；显式配置的 `ffprobe_path` 优先级最高且不会静默回退。
 
 ## 其他

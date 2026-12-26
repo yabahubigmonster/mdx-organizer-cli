@@ -215,12 +215,12 @@ def _add_tgto_sync(p):
     group.add_argument(
         "--tgto-sync-strm", dest="tgto_sync_strm", action="store_true", default=None,
         help="本次整理有新增/替换时强制触发 TgtoDrive 指定同步组的立即同步（覆盖配置开关；默认按配置）"
-             "（过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代）",
+             "（遗留功能，已停止维护）",
     )
     group.add_argument(
         "--no-tgto-sync-strm", dest="tgto_sync_strm", action="store_false", default=None,
         help="本次强制不触发 TgtoDrive 指定同步组的立即同步（覆盖配置开关）"
-             "（过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代）",
+             "（遗留功能，已停止维护）",
     )
 
 
@@ -2740,12 +2740,12 @@ def build_parser():
                    help="修改 dest_root 时历史库处理：new=备份旧库并新建空库（默认）；migrate=备份后迁移 target_path 前缀")
     p.set_defaults(func=cmd_config_set_dirs)
 
-    p = sub.add_parser("tgto-groups", help="只读查询 TgtoDrive 手动同步组（用于选择 tgto_group_id；CLI 不创建/修改组；过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代）")
+    p = sub.add_parser("tgto-groups", help="只读查询 TgtoDrive 手动同步组（遗留功能，已停止维护；CLI 不创建/修改组）")
     _add_config(p)
     p.add_argument("--json", action="store_true", help="以 JSON 输出同步组列表")
     p.set_defaults(func=cmd_tgto_groups)
 
-    p = sub.add_parser("config-tgto", help="非交互更新 TgtoDrive 同步钩子配置（不建组、不改 OpenList 令牌与三个目录；过渡功能，已冻结，后续由 TgtoDrive 守卫插件替代）")
+    p = sub.add_parser("config-tgto", help="非交互更新 TgtoDrive 同步钩子配置（遗留功能，已停止维护；不建组、不改 OpenList 令牌与三个目录）")
     _add_config(p)
     p.add_argument("--tgto-sync-enabled", choices=["on", "off"], default=None,
                    help="TgtoDrive 同步钩子开关（on/off）")
