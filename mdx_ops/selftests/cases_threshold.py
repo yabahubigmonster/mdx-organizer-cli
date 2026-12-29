@@ -1,4 +1,4 @@
-"""离线自测：固定 50 MiB 广告小视频剔除 + 可选低阈值剔除（plan_version=16）。
+"""离线自测：固定 50 MiB 广告小视频剔除 + 可选低阈值剔除（plan_version=17）。
 
 - 固定广告剔除：AD_VIDEO_MAX_BYTES=50 MiB，恒定不可配置/不可关闭，reason=below_ad_threshold；
 - 可选低阈值：DEFAULT_THRESHOLD_BYTES=0 默认关闭，配置或单次 --below-gib 启用，reason=below_threshold；
@@ -68,11 +68,11 @@ def _cfg(**overrides) -> Config:
 
 
 def _run_threshold_plan_test(check):
-    """纯逻辑：常量/默认值、固定广告优先剔除、可选阈值、互不重复计数、probe 过滤、版本 16。"""
+    """纯逻辑：常量/默认值、固定广告优先剔除、可选阈值、互不重复计数、probe 过滤、版本 17。"""
     from ..executor import validate_plan_compatibility
     from ..openlist import FatalAbort
 
-    check(AD_VIDEO_MAX_BYTES == AD and DEFAULT_THRESHOLD_BYTES == 0 and PLAN_VERSION == 16,
+    check(AD_VIDEO_MAX_BYTES == AD and DEFAULT_THRESHOLD_BYTES == 0 and PLAN_VERSION == 17,
           f"广告/可选阈值常量或计划版本异常: {AD_VIDEO_MAX_BYTES}/{DEFAULT_THRESHOLD_BYTES}/{PLAN_VERSION}")
     cfg = _cfg()
     check(cfg.threshold_bytes == 0, f"缺省配置可选阈值应默认关闭: {cfg.threshold_bytes}")
@@ -94,7 +94,7 @@ def _run_threshold_plan_test(check):
     rows_by_name = {r["name"]: r for r in plan["rows"]}
     s = plan["summary"]
 
-    check(plan["plan_version"] == 16 and plan["ad_threshold_bytes"] == AD
+    check(plan["plan_version"] == 17 and plan["ad_threshold_bytes"] == AD
           and plan["threshold_bytes"] == 0 and plan["threshold_enabled"] is False
           and plan["threshold_source"] == "off",
           f"默认计划阈值字段异常: v={plan.get('plan_version')} ad={plan.get('ad_threshold_bytes')} "
@@ -261,8 +261,8 @@ def _run_threshold_plan_test(check):
     check(probe_summary["candidates"] == 0 and probe_summary["probed"] == 0 and not called,
           f"probe_rows 应排除广告/低于阈值视频: {probe_summary} called={called}")
 
-    # 当前计划版本 16；旧 15/14 计划应被 apply 拒绝
-    for old_v in (15, 14):
+    # 当前计划版本 17；旧 16/15 计划应被 apply 拒绝
+    for old_v in (16, 15):
         try:
             validate_plan_compatibility(dict(plan, plan_version=old_v), cfg)
             check(False, f"plan_version={old_v} 的旧计划应被 apply 拒绝")
@@ -304,7 +304,7 @@ def _run_threshold_cli_test(check):
             ])
             plan = json.loads((run_dir / "plan.json").read_text(encoding="utf-8")) if rc == 0 else {}
             s = plan.get("summary") or {}
-            check(rc == 0 and plan.get("plan_version") == 16
+            check(rc == 0 and plan.get("plan_version") == 17
                   and plan.get("threshold_bytes") == 0 and plan.get("threshold_enabled") is False
                   and plan.get("threshold_source") == "off"
                   and plan.get("ad_threshold_bytes") == AD,

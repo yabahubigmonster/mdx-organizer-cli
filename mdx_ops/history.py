@@ -1,25 +1,28 @@
 """内部历史库（本地 SQLite）：记录已成功归档的视频，供后续同番号版本择优。
 
-2026-12-22 新规则（v2）：
-- 判重身份 = 番号 + extra（FLAB 片段）+ 分集 part；版本、字幕、分辨率不再拆身份；
+2026-12-30 schema v3：
+- 判重身份 = 归一番号（number_key：系列 + 数字值）+ extra（FLAB 片段）+ 分集 part；
+  版本、字幕、分辨率不拆身份；展示用 number / 路径保持原串；
 - 同一身份只保留最佳一份，优先级：版本档位（LTX > 破解 > 流出 > 无码 > 有码）
   > 分辨率 > 中文字幕 -C > 文件大小；
 - 后续同身份较差/相同候选由计划器移入回收站；新候选更优时替换旧档（旧档视频入回收站）；
-- schema v1 旧库在首次打开时自动备份到同目录 `.bak_schema1_时间戳.sqlite3` 后迁移并压缩为每身份一条最佳记录；
+- schema < 3 旧库首次写打开（含 open_existing 触发的升级）先备份到 `.bak_schema{ver}_时间戳.sqlite3`，
+  再在单事务内按新身份键重建、按 compare_rank 留优并保留最早 first_organized_at；
+  被合并掉的旧行写入同目录 `.migration_conflicts_<时间戳>.json` 并挂到实例属性；
 - 只写本地，不写云盘；仅归档成功并经执行器回读后才记录。
 """
 from __future__ import annotations
 
 import json
-import shutil
+import os
 import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
 
-from .naming import content_key, version_tier_from_mosaic
+from .naming import content_key, number_key, numbers_match, version_tier_from_mosaic
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def now_iso() -> str:
@@ -162,6 +165,17 @@ def _columns(conn) -> set[str]:
         return set()
 
 
+def _next_available_path(stem: str, suffix: str) -> Path:
+    """按 `<stem><suffix>` / `<stem>_N<suffix>` 取一个尚不存在的本地路径，避免覆盖已有文件。"""
+    idx = 0
+    while True:
+        tag = "" if idx == 0 else f"_{idx}"
+        p = Path(f"{stem}{tag}{suffix}")
+        if not p.exists():
+            return p
+        idx += 1
+
+
 class HistoryDB:
     """线程安全的本地 SQLite 历史库（执行器多 worker 并发写时由内部锁串行化）。"""
 
@@ -171,6 +185,8 @@ class HistoryDB:
             raise ValueError("历史库路径不能为空")
         self.readonly = readonly
         self.migration_backup: str | None = None
+        self.migration_conflicts_file: str | None = None
+        self.migration_conflicts: list[dict] = []
         if raw == ":memory:":
             self.path = raw
         else:
@@ -210,6 +226,10 @@ class HistoryDB:
                     raise RuntimeError(
                         f"历史库无法打开（文件损坏或不是 SQLite 数据库）：{self.path}"
                     ) from exc
+                except Exception:
+                    conn.close()
+                    self.conn = None
+                    raise
             else:
                 try:
                     ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -235,73 +255,128 @@ class HistoryDB:
         cols = _columns(conn) if table else set()
         needs_migrate = table and ("version_tier" not in cols or ver < SCHEMA_VERSION)
         if needs_migrate:
-            self._migrate_v1_to_v2(ver)
+            self._migrate_schema(ver)
             return
         conn.executescript(_CREATE_SQL)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
 
-    def _migrate_v1_to_v2(self, ver: int):
+    def _migrate_schema(self, ver: int):
+        """通用版本迁移（ver < SCHEMA_VERSION）：先备份，再单事务按新身份键重建并留痕被合并行。"""
         conn = self._require_conn()
-        if self.path == ":memory:":
-            backup = ""
-        else:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = f"{self.path}.bak_schema{max(ver, 1)}_{stamp}.sqlite3"
-            shutil.copy2(self.path, backup)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = ""
+        if self.path != ":memory:":
+            backup_path = _next_available_path(
+                f"{self.path}.bak_schema{ver}_{stamp}", ".sqlite3"
+            )
+            backup = str(backup_path)
+            _sqlite_backup_snapshot(Path(self.path), backup_path)
             self.migration_backup = backup
-        rows = [dict(r) for r in conn.execute("SELECT * FROM organized_videos").fetchall()]
-        grouped: dict[str, dict] = {}
-        first_seen: dict[str, str] = {}
-        for r in rows:
-            key = row_identity_key(r)
-            rec = {
-                "identity_key": key,
-                "number": str(r.get("number") or ""),
-                "extra": str(r.get("extra") or ""),
-                "part": _norm_part(r.get("part")),
-                "version_tier": _version_tier(r),
-                "mosaic": str(r.get("mosaic") or ""),
-                "subtitle": 1 if r.get("subtitle") else 0,
-                "size_bytes": int(r.get("size_bytes") or 0),
-                "resolution_height": _resolution(r.get("resolution_height")),
-                "category": r.get("category"),
-                "target_path": r.get("target_path"),
-                "folder_rel": r.get("folder_rel"),
-                "target_name": r.get("target_name"),
-                "source_path": r.get("source_path"),
-                "source_name": r.get("source_name"),
-                "spec_json": r.get("spec_json") or "{}",
-                "first_organized_at": r.get("first_organized_at") or now_iso(),
-                "updated_at": r.get("updated_at") or now_iso(),
-            }
-            ts = rec["first_organized_at"]
-            if key not in first_seen or (ts and ts < first_seen[key]):
-                first_seen[key] = ts
-            old = grouped.get(key)
-            if old is None or compare_rank(rec, old) > 0:
+
+        conflict_path: Path | None = None
+        conflicts: list[dict] = []
+        conflict_written = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [dict(r) for r in conn.execute("SELECT * FROM organized_videos").fetchall()]
+            groups: dict[str, list[tuple[dict, dict]]] = {}
+            for r in rows:
+                rec = {
+                    "number": str(r.get("number") or ""),
+                    "extra": str(r.get("extra") or ""),
+                    "part": _norm_part(r.get("part")),
+                    "version_tier": _version_tier(r),
+                    "mosaic": str(r.get("mosaic") or ""),
+                    "subtitle": 1 if r.get("subtitle") else 0,
+                    "size_bytes": int(r.get("size_bytes") or 0),
+                    "resolution_height": _resolution(r.get("resolution_height")),
+                    "category": r.get("category"),
+                    "target_path": r.get("target_path"),
+                    "folder_rel": r.get("folder_rel"),
+                    "target_name": r.get("target_name"),
+                    "source_path": r.get("source_path"),
+                    "source_name": r.get("source_name"),
+                    "spec_json": r.get("spec_json") or "{}",
+                    "first_organized_at": r.get("first_organized_at") or now_iso(),
+                    "updated_at": r.get("updated_at") or now_iso(),
+                }
+                rec["identity_key"] = row_identity_key(rec)
+                groups.setdefault(rec["identity_key"], []).append((r, rec))
+
+            grouped: dict[str, dict] = {}
+            for key, pairs in groups.items():
+                best_pair = pairs[0]
+                for pair in pairs[1:]:
+                    if compare_rank(pair[1], best_pair[1]) > 0:
+                        best_pair = pair
+                rec = dict(best_pair[1])
+                timestamps = [
+                    str(p[1].get("first_organized_at") or "")
+                    for p in pairs if p[1].get("first_organized_at")
+                ]
+                if timestamps:
+                    rec["first_organized_at"] = min(timestamps)
                 grouped[key] = rec
-        conn.execute("BEGIN")
-        conn.execute("DROP TABLE IF EXISTS organized_videos_v1")
-        conn.execute("ALTER TABLE organized_videos RENAME TO organized_videos_v1")
-        for stmt in _CREATE_SQL.strip().split(";"):
-            stmt = stmt.strip()
-            if stmt:
-                conn.execute(stmt)
-        cols = ", ".join(_RECORD_COLS)
-        marks = ", ".join("?" for _ in _RECORD_COLS)
-        for key, rec in grouped.items():
-            if key in first_seen:
-                rec["first_organized_at"] = first_seen[key]
-            conn.execute(f"INSERT INTO organized_videos ({cols}) VALUES ({marks})",
-                         [rec[c] for c in _RECORD_COLS])
-        conn.execute("DROP TABLE organized_videos_v1")
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        conn.commit()
+                for old_row, loser_rec in pairs:
+                    if old_row is best_pair[0]:
+                        continue
+                    conflicts.append({
+                        "old_identity_key": str(old_row.get("identity_key") or ""),
+                        "number": loser_rec["number"],
+                        "target_path": loser_rec["target_path"],
+                        "target_size": loser_rec["size_bytes"],
+                        "new_identity_key": key,
+                    })
+
+            conn.execute("DROP TABLE IF EXISTS organized_videos_v1")
+            conn.execute("ALTER TABLE organized_videos RENAME TO organized_videos_v1")
+            conn.execute("DROP INDEX IF EXISTS idx_organized_number")
+            for stmt in _CREATE_SQL.strip().split(";"):
+                stmt = stmt.strip()
+                if stmt:
+                    conn.execute(stmt)
+            cols = ", ".join(_RECORD_COLS)
+            marks = ", ".join("?" for _ in _RECORD_COLS)
+            for key in sorted(grouped):
+                rec = grouped[key]
+                conn.execute(f"INSERT INTO organized_videos ({cols}) VALUES ({marks})",
+                             [rec[c] for c in _RECORD_COLS])
+            conn.execute("DROP TABLE organized_videos_v1")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+            # 冲突报告在提交前原子落盘，避免“库已迁移但合并记录静默丢失”；仅冲突存在时写。
+            if conflicts and self.path != ":memory:":
+                conflict_path = _next_available_path(
+                    f"{self.path}.migration_conflicts_{stamp}", ".json"
+                )
+                payload = json.dumps(conflicts, ensure_ascii=False, indent=2) + "\n"
+                tmp = conflict_path.with_name(f".{conflict_path.name}.{os.getpid()}.tmp")
+                try:
+                    tmp.write_text(payload, encoding="utf-8")
+                    os.replace(tmp, conflict_path)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+                conflict_written = True
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            if conflict_written and conflict_path is not None:
+                try:
+                    conflict_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+        if conflict_path is not None and conflicts:
+            self.migration_conflicts_file = str(conflict_path)
+            self.migration_conflicts = conflicts
 
     @classmethod
     def open_existing(cls, path):
-        """计划阶段使用：文件不存在返回 None；v1 旧库会先自动备份并迁移到 v2。"""
+        """计划/只读阶段使用：文件不存在返回 None；schema < 3 旧库会先备份并自动迁移到 v3。"""
         raw = str(path or "").strip()
         if not raw:
             return None
@@ -505,16 +580,36 @@ class HistoryDB:
             conn = self._require_conn()
             try:
                 if number:
-                    cur = conn.execute(
-                        "SELECT * FROM organized_videos WHERE number = ? ORDER BY updated_at DESC LIMIT ?",
-                        (str(number).strip(), limit),
-                    )
-                else:
-                    cur = conn.execute(
-                        "SELECT * FROM organized_videos ORDER BY updated_at DESC LIMIT ?", (limit,)
-                    )
+                    query = str(number)
+                    q_key = number_key(query)
+                    cur = conn.execute("SELECT * FROM organized_videos ORDER BY updated_at DESC")
+                    out: list[dict] = []
+                    for r in cur:
+                        row = dict(r)
+                        rnum = str(row.get("number") or "")
+                        if numbers_match(rnum, query) or (q_key and number_key(rnum) == q_key):
+                            out.append(row)
+                            if len(out) >= limit:
+                                break
+                    return out
+                cur = conn.execute(
+                    "SELECT * FROM organized_videos ORDER BY updated_at DESC LIMIT ?", (limit,)
+                )
                 return [dict(r) for r in cur.fetchall()]
             except sqlite3.OperationalError:
+                return []
+
+    def find_by_size(self, size_bytes: int) -> list[dict]:
+        """按字节大小精确查询全部历史记录（供 planner 同字节跨番号兜底复核使用）。"""
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                cur = conn.execute(
+                    "SELECT * FROM organized_videos WHERE size_bytes = ? ORDER BY number, target_path",
+                    (int(size_bytes),),
+                )
+                return [dict(r) for r in cur.fetchall()]
+            except (sqlite3.OperationalError, TypeError, ValueError):
                 return []
 
     def count(self) -> int:

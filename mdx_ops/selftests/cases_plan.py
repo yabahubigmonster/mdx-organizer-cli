@@ -173,7 +173,7 @@ def _run_path_category_plan_test(check):
     check(by_name["AA-001.mp4"]["action"] == "archive"
           and by_name["AA-001.mp4"]["target_path"] == "/media/其他/AA/AA-001/AA-001.mp4", "AA-001 应归档到其他/AA")
     check(by_name["www@CC-003.mp4"]["action"] == "archive", "CC-003 应保留最大")
-    check(by_name["4k@CC-003.mp4"]["action"] == "trash" and by_name["4k@CC-003.mp4"]["reason"].startswith("same_number_"),
+    check(by_name["4k@CC-003.mp4"]["action"] == "trash" and by_name["4k@CC-003.mp4"]["reason"].startswith("same_number"),
           "CC-003 较小者应入回收站")
     check(by_name["DD-004-CD1.mp4"]["action"] == "archive" and by_name["DD-004-CD2.mp4"]["action"] == "archive",
           "DD-004 分集两份都应归档")
@@ -222,9 +222,9 @@ def _run_path_category_plan_test(check):
           f"待回收番号清单异常: {plan['trash_numbered_videos']}")
     check(s.get("replacement_count") == 1 and len(plan.get("replaced_numbered_videos") or []) == 1,
           f"旧档替换汇总异常: {s.get('replacement_count')}")
-    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 16
-          and PLAN_VERSION == 16 and "ltx_source_folders" not in plan,
-          "计划应标记 plan_version=16 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
+    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 17
+          and PLAN_VERSION == 17 and "ltx_source_folders" not in plan,
+          "计划应标记 plan_version=17 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
     from ..executor import validate_plan_compatibility
     from ..openlist import FatalAbort
     try:

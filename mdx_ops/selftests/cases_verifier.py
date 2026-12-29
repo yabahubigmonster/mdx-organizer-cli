@@ -286,8 +286,8 @@ def _run_verifier_test(check):
         check(done["history_enabled"] is True and done["history_backup"]
               and Path(done["history_backup"]).exists()
               and done["history_removed_count"] == 2
-              and {r["identity_key"] for r in done["history_removed"]} == {"AAA-001||", "BBB-002||"}
-              and _history_keys(hist_path) == {"CCC-003||", "DDD-004||"},
+              and {r["identity_key"] for r in done["history_removed"]} == {"AAA-1||", "BBB-2||"}
+              and _history_keys(hist_path) == {"CCC-3||", "DDD-4||"},
               f"历史库同步/备份异常: enabled={done['history_enabled']} backup={done['history_backup']} "
               f"removed={done['history_removed']} left={_history_keys(hist_path)}")
 
@@ -348,7 +348,7 @@ def _run_verifier_test(check):
               and tx_res["history_removed_count"] == 0
               and tx_res["history_enabled"] is True and tx_res["history_backup"]
               and any("历史库记录删除失败" in e for e in tx_res["errors"])
-              and _history_keys(tx_path) == {"EEE-005||"},
+              and _history_keys(tx_path) == {"EEE-5||"},
               f"历史库删除失败应回滚并记录错误: removed={tx_res['removed_count']} "
               f"hist={tx_res['history_removed']} errors={tx_res['errors']} keys={_history_keys(tx_path)}")
 
@@ -645,7 +645,7 @@ def _run_audit_prune_cli_test(check):
                 check(saved.get("history_enabled") is True and saved.get("history_removed_count") == 1
                       and saved.get("history_backup") and Path(saved["history_backup"]).exists()
                       and len(backups) >= 1
-                      and _history_keys(hist_path) == {"ZZZ-002||"}
+                      and _history_keys(hist_path) == {"ZZZ-2||"}
                       and Config.load(str(cfg2), use_env=False).threshold_bytes == 0,
                       f"prune-small 历史库同步/备份/不持久化异常: saved={saved.get('history_removed')} "
                       f"backups={len(backups)} keys={_history_keys(hist_path)} "

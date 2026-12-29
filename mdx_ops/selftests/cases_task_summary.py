@@ -574,8 +574,9 @@ def _run_tiering_and_retention_test(check):
     check(task_summary.should_report(a_ok) and task_summary.should_report(a_fail)
           and not task_summary.should_report(b_ok)
           and task_summary.should_report(b_fail) and task_summary.should_report(b_cfg)
-          and {"organize", "plan", "apply", "repair", "doctor", "audit", "prune-small",
+          and {"organize", "plan", "apply", "repair", "doctor", "audit", "prune-small", "purge",
                "history-import", "history-rebuild"} == set(task_summary.FULL_REPORT_COMMANDS)
+          and "find" not in task_summary.FULL_REPORT_COMMANDS
           and not ({"status", "history", "parse", "privacy", "folder-rule", "config-init",
                     "config-set-dirs", "config-tgto", "config-threshold", "tgto-groups"} & task_summary.FULL_REPORT_COMMANDS),
           "should_report 分类/完整报告命令集合异常")

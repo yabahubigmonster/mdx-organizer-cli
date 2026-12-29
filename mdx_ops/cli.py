@@ -63,10 +63,12 @@ from .privacy import (
     append_exec_report,
     audit_public,
     display_path,
+    find_public,
     history_public,
     is_env_enabled,
     plan_summary_public,
     prune_public,
+    purge_public,
     redact_url_credentials,
     repair_plan_public,
     repair_summary_public,
@@ -84,6 +86,7 @@ from .repair import _scan_terminal_folders, build_repair_plan, execute_repair
 from .scanner import fetch_folder_files, scan_sources, scan_target_parents
 from .secret_store import unprotect_secret
 from .selftest import run_selftest
+from .targeted import find_by_number, purge_dest, validate_purge_rel_path
 from .tgto_sync import (
     group_id_problem,
     list_manual_groups,
@@ -91,16 +94,32 @@ from .tgto_sync import (
     trigger_strm_sync,
     write_sync_result,
 )
-from .verifier import audit_ltx, prune_small_ltx
+from .verifier import audit_ltx, find_duplicate_size_groups, prune_small_ltx
 
 GIB = 1024 ** 3
 CONFIRM_PRUNE_PHRASE = "确认清理已整理目录"
+CONFIRM_PURGE_PHRASE = "确认删除已整理文件"
 PRUNE_WARNING_LINE = "警告：这是对已整理目录的删除操作，删除有风险，别拿一时圣贤当永久！！！"
 PRUNE_WARNING_LINES = (
     PRUNE_WARNING_LINE,
     "视频及其外挂字幕会移入 123 云盘回收站（不永久删除，可在回收站恢复）",
     "本命令为单次清理，不写入/不保留任何阈值设置，不要当作永久规则",
 )
+PURGE_WARNING_LINES = (
+    PRUNE_WARNING_LINE,
+    "将调用 OpenList 删除接口（fs/remove）删除目标文件与目录；是否进入云盘回收站取决于云盘/OpenList 设置，"
+    "请自行确认可恢复性（本命令不执行永久删除）",
+    "本命令为单次定向删除，不写入/不保留任何规则设置",
+)
+
+
+def _print_purge_warning(*, to_stderr: bool = False) -> None:
+    """purge 醒目警告：扫描/执行前打印；--json 模式写 stderr 保持 stdout 纯 JSON。"""
+    stream = sys.stderr if to_stderr else sys.stdout
+    print("!" * 61, file=stream)
+    for line in PURGE_WARNING_LINES:
+        print(line, file=stream)
+    print("!" * 61, file=stream)
 
 
 def _print_prune_warning(*, to_stderr: bool = False) -> None:
@@ -678,6 +697,8 @@ def cmd_plan(args):
                 print(f"  - {item['number']} | {item['size_GiB']} GiB | 原因={item['reason']} | 原路径={item['path']} | 新目标={item.get('new_target')}")
     if s["hold_count"]:
         print("\n[人工复核项]")
+        if "possible_duplicate_same_size" in (s.get("hold_reasons") or {}):
+            print("  说明：possible_duplicate_same_size = 同字节跨番号疑似重复，需人工核对后再处置（不归档、不删除、不替换）")
         for i, r in enumerate([x for x in plan["rows"] if x.get("action") == "hold"][:30], 1):
             if privacy:
                 print(f"  - #{i} | 番号={r.get('number') or '-'} | 原因={r.get('reason')} | 大小={r['size']/GIB:.3f} GiB")
@@ -1156,6 +1177,42 @@ def _print_audit(a: dict, privacy: bool = False):
                 print(f"  - #{i}  {b['GiB']} GiB")
             else:
                 print(f"  - {b['name']}  {b['GiB']} GiB")
+    if "dup_size" in a:
+        ds = a.get("dup_size") or {}
+        print("\n同字节跨番号检查（历史库，大小严格大于 50 MiB）：")
+        if not ds.get("enabled"):
+            print(f"  - 未执行：{ds.get('reason') or '内部历史库不可用'}")
+        else:
+            groups = ds.get("groups") or []
+            if not groups:
+                print("未发现同字节跨番号记录")
+            for g in groups:
+                nums = "、".join(str(n) for n in (g.get("numbers") or []))
+                print(f"  - 大小 {g.get('size_bytes')} B；番号：{nums}")
+                for r in g.get("rows") or []:
+                    if privacy:
+                        print(f"      * {r.get('number')} | {r.get('size_bytes')} B（路径/文件名已隐藏）")
+                    else:
+                        print(f"      * {r.get('number')} | {r.get('size_bytes')} B | {r.get('target_path') or r.get('target_name') or '-'}")
+
+
+def _audit_dup_size(cfg: Config) -> dict:
+    """读取内部历史库统计同字节跨番号组；库未启用/不存在/不可读时不算巡检错误。"""
+    if not cfg.history_db:
+        return {"enabled": False, "reason": "内部历史库未启用（history_db 为空或 off）"}
+    db = None
+    try:
+        db = HistoryDB.open_existing(cfg.history_db)
+        if db is None:
+            return {"enabled": False, "reason": "内部历史库文件不存在"}
+        rows = db.all_records()
+    except Exception:
+        return {"enabled": False, "reason": "内部历史库不可读取（未执行同字节跨番号统计）"}
+    finally:
+        if db is not None:
+            db.close()
+    groups = find_duplicate_size_groups(rows, include_paths=True)
+    return {"enabled": True, "group_count": len(groups), "groups": groups}
 
 
 def cmd_audit(args):
@@ -1165,12 +1222,16 @@ def cmd_audit(args):
     client = OpenListClient(cfg)
     task_summary.set_stage("只读巡检")
     a = scrub_obj(audit_ltx(client, cfg, deep=args.deep), secrets=_known_secrets(args, cfg))
+    if args.dup_size:
+        a["dup_size"] = _audit_dup_size(cfg)
     if args.out:
         out_path = Path(args.out).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(a, ensure_ascii=False, indent=2), encoding="utf-8")
     view = audit_public(a) if privacy else a
     task_summary.add("已整理目录数", _fmt_int(a.get("folder_count")))
+    if args.dup_size:
+        task_summary.add("同字节跨番号组数", _fmt_int((a.get("dup_size") or {}).get("group_count", 0)))
     task_summary.add("总大小", f"{float(a.get('total_GiB') or 0):.2f} GiB")
     task_summary.add("低于阈值目录数", _fmt_int(a.get("below_threshold_count")))
     task_summary.add("低于阈值体积", f"{float(a.get('below_threshold_GiB') or 0):.2f} GiB")
@@ -1296,6 +1357,252 @@ def cmd_prune_small(args):
     if res.get("errors") or (apply and res.get("failed")):
         return 1
     return 0
+
+
+def _print_find_text(res: dict[str, Any], view: dict[str, Any], *, privacy: bool) -> None:
+    print(f"查询番号：{res['number_query']}（匹配键：{', '.join(res['number_keys'])}）")
+    print(f"历史库：{'已启用' if res['history_enabled'] else '未启用或不存在'}；命中 {len(res['history_matches'])} 条")
+    hist_items = view.get("history_matches") or []
+    for i, row in enumerate(hist_items, 1):
+        status = row.get("cloud_status")
+        if privacy:
+            print(f"  - 历史 #{i}：云端状态 {status}，{int(row.get('size_bytes') or 0)} B")
+        else:
+            shown_target = row.get("target_path") or row.get("target_name") or "（未记录路径）"
+            print(f"  - 历史记录：{shown_target}  云端状态：{status}")
+
+    dirs_view = view.get("directories") or []
+    if dirs_view:
+        print(f"目录清单（{len(dirs_view)} 个）：")
+        if privacy:
+            for d in dirs_view:
+                print(
+                    f"  - 目录 #{d['index']}：{d['file_count']} 个文件，{d['total_bytes']} B，"
+                    f"in_history={str(d['in_history']).lower()}"
+                )
+                for f in d.get("files") or []:
+                    print(f"      文件 #{f['index']}：{f['kind']}  {f['size']} B")
+        else:
+            for d in dirs_view:
+                print(
+                    f"  - {d['path']}（番号 {d['number']}，{d['file_count']} 个文件，"
+                    f"{d['total_bytes']} B，历史库内：{'是' if d['in_history'] else '否'}）"
+                )
+                for f in d.get("files") or []:
+                    print(f"      - {f['name']}  {f['size']} B  {f['kind']}")
+
+    loose_view = view.get("loose_files") or []
+    if loose_view:
+        print(f"散文件清单（{len(loose_view)} 个）：")
+        for i, f in enumerate(loose_view, 1):
+            if privacy:
+                print(f"  - 散文件 #{f.get('index', i)}：{f['size']} B  {f['kind']}")
+            else:
+                print(f"  - {f['path']}  {f['size']} B  {f['kind']}")
+
+    if int(res.get("total_files") or 0) == 0:
+        print("未找到匹配该番号的已整理目录或散文件。")
+    else:
+        print(f"合计：{res['total_files']} 个文件，{res['total_bytes']} B")
+
+    err_view = view.get("errors") or []
+    for i, err in enumerate(err_view, 1):
+        print(f"错误 #{i}：{err}")
+
+
+def cmd_find(args: Any) -> int:
+    task_summary.set_stage("加载配置")
+    cfg = Config.load(args.config, profile=args.profile)
+    privacy = _privacy_enabled(args, cfg=cfg)
+    query = str(getattr(args, "number", "") or "").strip()
+    if not query:
+        raise ConfigError("find --number 必须提供非空番号")
+    client = OpenListClient(cfg)
+    task_summary.set_stage("只读定位已整理文件")
+    res = scrub_obj(
+        find_by_number(
+            client, cfg, query, scan=bool(args.scan), history_db=cfg.history_db,
+        ),
+        secrets=_known_secrets(args, cfg),
+    )
+    view = find_public(res) if privacy else res
+    task_summary.add("番号", query)
+    task_summary.add("历史库命中", _fmt_int(len(res.get("history_matches") or [])))
+    task_summary.add("命中目录数", _fmt_int(len(res.get("directories") or [])))
+    task_summary.add(
+        "文件数与体积",
+        f"{_fmt_int(res.get('total_files'))} 个，{int(res.get('total_bytes') or 0) / GIB:.2f} GiB",
+    )
+    if res.get("errors"):
+        task_summary.set_error(f"定位存在读取错误：{len(res['errors'])} 条")
+    if args.json:
+        _print(view)
+    else:
+        _print_find_text(res, view, privacy=privacy)
+    return 1 if res.get("errors") else 0
+
+
+def _print_purge_text(
+    res: dict[str, Any], view: dict[str, Any], *, privacy: bool, apply: bool,
+) -> None:
+    mode_label = "按番号整目录/散文件" if res["mode"] == "number" else "按相对路径"
+    print(f"模式：{mode_label}（{'执行' if apply else '预览'}）")
+    print(f"已整理目录：{'已隐藏' if privacy else res['dest_root']}")
+    if res["mode"] == "number":
+        print(f"查询番号：{res['number_query']}")
+    elif not privacy:
+        print(f"目标相对路径：{res['path_rel']}")
+    else:
+        print("目标相对路径：已隐藏")
+    print(
+        f"目标文件：{res['target_count']} 个，共 {res['targets_bytes']} B（{res['target_bytes_GiB']} GiB）；"
+        f"目标目录：{len(res['target_dirs'])} 个；已不存在：{res['already_absent_count']} 个"
+    )
+    if res["target_count"] == 0 and not res.get("already_absent") and not res.get("target_dirs"):
+        print("未找到匹配的删除目标。")
+
+    target_view = view.get("targets") or []
+    for i, item in enumerate(target_view, 1):
+        if privacy:
+            print(f"  - 目标 #{item.get('index', i)}：{item['size']} B  {item['kind']}")
+        else:
+            print(f"  - {item['rel_path']}  {item['size']} B  {item['kind']}")
+    if not privacy and res.get("target_dirs"):
+        print("待回收目录（从深到浅、仅空目录）：")
+        for d in res["target_dirs"][:50]:
+            print(f"  - 目录：{d['rel_path']}")
+
+    if not apply:
+        for i, err in enumerate(view.get("errors") or [], 1):
+            print(f"  - 错误 #{i}：{err}")
+        print(
+            f"\n当前为预览模式，未做任何修改；确认后加 --yes --confirm-purge \"{CONFIRM_PURGE_PHRASE}\" "
+            "才会执行删除。"
+        )
+        return
+
+    print(
+        f"已删除文件：{res['removed_count']} 个（{res['removed_bytes']} B，{res['removed_GiB']} GiB）；"
+        f"已不存在：{res['already_absent_count']} 个；已回收目录：{res['removed_folder_count']} 个"
+    )
+    hist_line = (
+        f"删除 {res['history_removed_count']} 条记录"
+        if res.get("history_enabled") else "未启用/跳过"
+    )
+    if res.get("history_backup"):
+        backup_shown = display_path(res["history_backup"]) if privacy else res["history_backup"]
+        hist_line += f"；备份：{backup_shown}"
+    elif res.get("history_skipped_reason"):
+        hist_line += f"（{res['history_skipped_reason']}）"
+    print(f"历史库：{hist_line}")
+    print(f"失败：{res['failed_count']} 条；跳过：{res['skipped_count']} 条")
+    if view.get("failed"):
+        for i, f in enumerate(view["failed"][:20], 1):
+            if privacy:
+                print(f"  - 失败 #{f.get('index', i)}：{f.get('error')}")
+            else:
+                print(f"  - 失败 {f.get('rel_path') or f.get('path')}：{f.get('error')}")
+    if view.get("skipped"):
+        for i, s in enumerate(view["skipped"][:20], 1):
+            if privacy:
+                print(f"  - 跳过 #{s.get('index', i)}：reason={s.get('reason')}")
+            else:
+                print(f"  - 跳过 {s.get('rel_path') or s.get('path')}：reason={s.get('reason')}")
+    for i, err in enumerate(view.get("errors") or [], 1):
+        print(f"  - 错误 #{i}：{err}")
+    run_dir = res.get("run_dir") or ""
+    if run_dir:
+        shown_run = display_path(run_dir) if privacy else run_dir
+        print(f"运行目录：{shown_run}")
+
+
+def cmd_purge(args: Any) -> int:
+    task_summary.set_stage("加载配置")
+    cfg = Config.load(args.config, profile=args.profile)
+    privacy = _privacy_enabled(args, cfg=cfg)
+    number_arg = getattr(args, "number", None)
+    path_arg = getattr(args, "path", None)
+    if (number_arg is None) == (path_arg is None):
+        raise ConfigError("purge 必须且只能指定 --number 或 --path 之一")
+    number_query: str | None = None
+    path_rel: str | None = None
+    if number_arg is not None:
+        number_query = str(number_arg).strip()
+        if not number_query:
+            raise ConfigError("purge --number 不能为空")
+    else:
+        path_rel = validate_purge_rel_path(str(path_arg or ""))
+
+    apply = bool(args.yes)
+    if apply and str(getattr(args, "confirm_purge", "") or "") != CONFIRM_PURGE_PHRASE:
+        raise ConfigError(
+            f"--yes 执行定向删除必须同时提供 --confirm-purge \"{CONFIRM_PURGE_PHRASE}\"（原样输入确认短语）"
+        )
+
+    _print_purge_warning(to_stderr=bool(args.json))
+    client = OpenListClient(cfg)
+    task_summary.set_stage("执行定向删除" if apply else "扫描删除目标")
+    res = scrub_obj(
+        purge_dest(
+            client, cfg, number=number_query, path=path_rel,
+            apply=apply, history_db=cfg.history_db,
+        ),
+        secrets=_known_secrets(args, cfg),
+    )
+
+    if args.out:
+        try:
+            out_path = Path(args.out).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
+        except Exception as exc:
+            res["errors"].append(
+                "写入 --out 结果失败：" + scrub_secrets(str(exc), secrets=_known_secrets(args, cfg))
+            )
+
+    if apply and res.get("run_dir"):
+        try:
+            run_dir_path = Path(str(res["run_dir"]))
+            purge_json = run_dir_path / "purge.json"
+            purge_json.write_text(
+                json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
+            task_summary.set_run_dir(run_dir_path)
+            task_summary.set_report(purge_json)
+        except Exception as exc:
+            res["errors"].append(
+                "写入 purge.json 失败：" + scrub_secrets(str(exc), secrets=_known_secrets(args, cfg))
+            )
+
+    view = purge_public(res) if privacy else res
+    task_summary.add("模式", "番号" if res["mode"] == "number" else "相对路径")
+    task_summary.add("目标文件", _fmt_count_gib(res.get("target_count"), res.get("target_bytes_GiB")))
+    task_summary.add("已删除", _fmt_count_gib(res.get("removed_count"), res.get("removed_GiB")))
+    task_summary.add("已不存在", _fmt_int(res.get("already_absent_count")))
+    task_summary.add("失败", _fmt_int(res.get("failed_count")))
+    task_summary.add("跳过", _fmt_int(res.get("skipped_count")))
+    task_summary.add("已删目录", _fmt_int(res.get("removed_folder_count")))
+    task_summary.add(
+        "历史库删除",
+        _fmt_int(res.get("history_removed_count")) if res.get("history_enabled") else "未启用/跳过",
+    )
+    task_summary.add("备份", "已生成" if res.get("history_backup") else "未生成")
+    if not apply:
+        task_summary.note("仅预览，未做修改")
+    if res.get("errors"):
+        task_summary.set_error(f"purge 存在错误：{len(res['errors'])} 条")
+    elif apply and res.get("failed"):
+        task_summary.set_error(f"purge 删除失败 {res.get('failed_count', 0)} 项")
+
+    if args.json:
+        _print(view)
+    else:
+        _print_purge_text(res, view, privacy=privacy, apply=apply)
+        if args.out:
+            print(f"\n已保存结果 JSON：{display_path(args.out) if privacy else args.out}")
+    return 1 if res.get("errors") or (apply and res.get("failed")) else 0
 
 
 def cmd_repair(args):
@@ -2314,6 +2621,13 @@ def _record_rebuild_metrics(folders_scanned: int, rows: list, unparsed: int,
         task_summary.note("复用扫描快照写库" if from_snapshot else "重新扫描并写库")
 
 
+def _dup_size_hint_line(dup_groups: list[dict]) -> str:
+    if not dup_groups:
+        return "同字节跨番号检查（大小严格大于 50 MiB）：未发现同字节跨番号记录"
+    return (f"同字节跨番号检查（大小严格大于 50 MiB）：发现 {len(dup_groups)} 组同字节跨番号记录"
+            "（仅提示，不阻断重建，请人工核对）")
+
+
 def cmd_history_rebuild(args):
     """手动限速只读扫描 dest_root 并重建本地历史库；不运行 ffprobe、不下载视频，默认预览。
 
@@ -2337,6 +2651,12 @@ def cmd_history_rebuild(args):
     unparsed = 0
     api_calls = 0
 
+    def _enrich_dup_summary(summary_dict: dict) -> list[dict]:
+        groups = find_duplicate_size_groups(rows, include_paths=False)
+        summary_dict["duplicate_size_groups"] = groups
+        summary_dict["duplicate_size_group_count"] = len(groups)
+        return groups
+
     if from_rows:
         snapshot_path = Path(str(from_rows)).expanduser()
         snapshot = load_scan_snapshot(snapshot_path, cfg.dest_root, allow_stale=allow_stale)
@@ -2354,11 +2674,13 @@ def cmd_history_rebuild(args):
             "from_snapshot": True,
             "snapshot_created_at": snapshot_created_at,
         }
+        dup_groups = _enrich_dup_summary(summary)
         if not args.yes:
             shown_snapshot = display_path(snapshot_path) if privacy else str(snapshot_path)
             _record_rebuild_metrics(folders_scanned, rows, unparsed, from_snapshot=True)
             print("历史库只读扫描预览（复用扫描快照，未访问云盘；不跑 ffprobe）：")
             print(json.dumps(summary, ensure_ascii=False, indent=2))
+            print(_dup_size_hint_line(dup_groups))
             print(f"使用扫描快照：{shown_snapshot}")
             print(f"确认后加 --yes --from-rows {shown_snapshot} 直接写库（不重扫）。")
             return 0
@@ -2419,12 +2741,14 @@ def cmd_history_rebuild(args):
             "videos_unparsed": unparsed,
             "api_calls": api_calls,
         }
+        dup_groups = _enrich_dup_summary(summary)
         snapshot_path = Path(str(dump_rows)).expanduser() if dump_rows else default_snapshot_path(cfg)
         write_scan_snapshot(snapshot_path, cfg.dest_root, rows, summary)
         if not args.yes:
             _record_rebuild_metrics(folders_scanned, rows, unparsed)
             print("历史库只读扫描预览（未写入；不跑 ffprobe，只按已整理目录/文件名与大小重建近似记录）：")
             print(json.dumps({**summary, "folders_scanned": folders_scanned}, ensure_ascii=False, indent=2))
+            print(_dup_size_hint_line(dup_groups))
             print("确认后加 --yes 执行：会先备份旧历史库并新建空库。注意：会逐目录请求 OpenList，受 0.7s 限速。")
             shown_snapshot = display_path(snapshot_path) if privacy else str(snapshot_path)
             print(f"扫描快照已保存：{shown_snapshot}（仅本机，含真实路径/文件名，请勿上传云盘）。")
@@ -2446,7 +2770,13 @@ def cmd_history_rebuild(args):
               f"解析 {len(rows)} 条视频（未能解析 {unparsed} 条）。")
     else:
         print(f"历史库已重建：扫描 {folders_scanned} 个归档目录，解析 {len(rows)} 条视频（未能解析 {unparsed} 条）。")
-    print(f"写入结果：{json.dumps(stats, ensure_ascii=False)}；OpenList 调用 {api_calls} 次。")
+    result_payload = {
+        **stats,
+        "duplicate_size_groups": dup_groups,
+        "duplicate_size_group_count": len(dup_groups),
+    }
+    print(f"写入结果：{json.dumps(result_payload, ensure_ascii=False)}；OpenList 调用 {api_calls} 次。")
+    print(_dup_size_hint_line(dup_groups))
     if reset_info.get("backup"):
         bp = display_path(reset_info["backup"]) if privacy else reset_info["backup"]
         print(f"旧历史库已备份：{bp}")
@@ -2615,6 +2945,8 @@ def build_parser():
     p = sub.add_parser("audit", help="只读巡检目标目录：体积分布、低于阈值、命名等")
     _add_config(p)
     p.add_argument("--deep", action="store_true", help="逐目录读取复核（较慢）")
+    p.add_argument("--dup-size", action="store_true",
+                   help="附加只读检查内部历史库中同字节（>50 MiB）但归一番号不同的疑似重复组")
     p.add_argument("--out", default=None, help="保存巡检结果 JSON")
     _add_privacy(p)
     p.add_argument("--json", action="store_true")
@@ -2633,6 +2965,29 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_prune_small)
 
+    p = sub.add_parser("find", help="按番号只读定位历史库与 dest_root 中的已整理目录/散文件")
+    _add_config(p)
+    p.add_argument("--number", default=None, help="要定位的番号（支持 LUXU-254 / 259LUXU-0254 等写法，非空必填）")
+    p.add_argument("--scan", action="store_true", help="即使历史库有命中也扫描 dest_root 兜底")
+    _add_privacy(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser(
+        "purge",
+        help="定向删除 dest_root 内指定番号目录/散文件或相对路径（破坏性；默认只预览；单次操作不保留规则）",
+    )
+    _add_config(p)
+    p.add_argument("--number", default=None, help="按番号定位：删匹配番号目录全部内容并回收空目录，另删分类根同名散文件")
+    p.add_argument("--path", default=None, help="按相对 dest_root 的路径：删单个文件或递归删除目录（受保护层除外）")
+    p.add_argument("--yes", action="store_true", help="执行删除（须同时给出正确 --confirm-purge 短语）")
+    p.add_argument("--confirm-purge", default=None,
+                   help=f"执行删除必须原样输入确认短语：{CONFIRM_PURGE_PHRASE}")
+    p.add_argument("--out", default=None, help="额外保存完整结果 JSON")
+    _add_privacy(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_purge)
+
     p = sub.add_parser("repair", help="对已整理目录按默认命名规则原地归一（默认只读预览；--yes --run-dir 执行）")
     _add_config(p)
     p.add_argument("--run-dir", default=None, help="修复运行目录（预览默认 runs/<时间戳>_repair；执行时指定预览生成的目录）")
@@ -2643,7 +2998,7 @@ def build_parser():
 
     p = sub.add_parser("history", help="查看内部历史库（只读）：已成功归档的视频与最佳规格记录")
     _add_config(p)
-    p.add_argument("--number", default=None, help="按番号精确筛选")
+    p.add_argument("--number", default=None, help="按番号归一化筛选（如 LUXU-254 可匹配库中 259LUXU-0254）")
     p.add_argument("--limit", type=int, default=50, help="最多显示条数（默认 50）")
     _add_privacy(p)
     p.add_argument("--json", action="store_true")

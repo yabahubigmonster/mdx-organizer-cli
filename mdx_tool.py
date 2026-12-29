@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MDx整理工具入口：python mdx_tool.py <plan|apply|status|audit|prune-small|parse|selftest>"""
+"""MDx整理工具入口：python mdx_tool.py <plan|apply|status|audit|prune-small|find|purge|parse|selftest>"""
 from __future__ import annotations
 
 import sys

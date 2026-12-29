@@ -128,7 +128,7 @@ def _run_history_extra_test(check):
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
         cols = {r[1] for r in conn.execute("PRAGMA table_info(organized_videos)")}
         conn.close()
-        check(ver == 2 and {"version_tier", "identity_key"} <= cols, f"v1 迁移后 schema 异常: {ver} {cols}")
+        check(ver == 3 and {"version_tier", "identity_key"} <= cols, f"v1 迁移后 schema 异常: {ver} {cols}")
         h2 = HistoryDB.open_existing(v1)
         check(h2 is not None and h2.readonly is True and h2.migration_backup is None,
               "已迁移的 v2 库再次打开不应重复迁移")

@@ -1,6 +1,6 @@
 """归档计划生成（纯逻辑，不联网）。
 
-2026-12-26 规则（1.9.1-beta / plan_version=16）：
+2026-12-30 规则（1.9.2-beta.1 / plan_version=17）：
 - 固定广告小视频剔除：任何视频文件小于固定常量 AD_VIDEO_MAX_BYTES（50 MiB，不可配置、
   不可关闭）时直接 action=trash / reason=below_ad_threshold 走回收站剔除，判定优先级最高，
   覆盖假番号/失败前缀/本应 hold/无番号等全部视频，不进入归档/识别失败/同号择优/历史库查询/
@@ -16,8 +16,11 @@
   跳过番号解析与规格探测（配置了 failed_root 则继续迁入，未配置则原地复核）；
 - 版本属性：文件夹版本规则强制覆盖 → 文件名显式版本 → 直接父目录名回退（字幕永不由父目录推断）；
 - 五档版本优先级：LTX > 破解 > 流出 > 无码 > 有码（流出不再人工 hold，输出 -流出）；
-- 同一视频只留一份：判重身份 = 番号 + extra(FLAB 片段) + 分集 part；
-  同一身份按 `版本档位 > 分辨率 > 字幕 -C > 文件大小` 选最佳；
+- 同一视频只留一份：判重身份 = number_key(番号)（系列 + 数字值）+ extra(FLAB 片段) + 分集 part；
+  展示 number 与目录/文件名保持原串；同一身份按 `版本档位 > 分辨率 > 字幕 -C > 文件大小` 选最佳；
+- 同字节跨番号兜底：历史库主记录未命中（或陈旧忽略）且候选大小严格大于 50 MiB（AD_VIDEO_MAX_BYTES），
+  若历史库存在同 size_bytes 且 number_key 不同的有番号记录，则 action=hold /
+  reason=possible_duplicate_same_size（附 possible_duplicates），需人工核对后再处置，不归档/不删除/不替换；
 - 待整理批次内较差候选、以及比对本地历史库/既有归档后较差或相同的候选，一律入回收站；
 - 外挂字幕随视频归档并同步为目标视频同名（保留原语言/版本余段）；淘汰/替换时仅当接手视频为 -C 或自带字幕才回收旧字幕，否则保留并改名接续；
   图片/nfo 等非视频非字幕附属文件不归档，清理阶段直接移入回收站；
@@ -43,6 +46,7 @@ from .naming import (
     VIDEO_EXTS,
     content_key,
     folder_name_for,
+    number_key,
     parse_media_name,
     resolve_category,
     series_prefix,
@@ -486,7 +490,11 @@ def _loss_reason(loser: dict, winner: dict, prefix: str = "same_number") -> str:
         return f"{prefix}_lower_resolution"
     if bool(loser.get("subtitle")) != bool(winner.get("subtitle")):
         return f"{prefix}_no_subtitle"
-    return f"{prefix}_smaller_size"
+    lsize = int(loser.get("size") or loser.get("size_bytes") or 0)
+    wsize = int(winner.get("size") or winner.get("size_bytes") or 0)
+    if lsize != wsize:
+        return f"{prefix}_smaller_size"
+    return prefix
 
 
 def _old_subtitle_items(folder_rel: str, old_name: str, files: dict | None, dest_root: str) -> list[dict]:
@@ -799,6 +807,39 @@ def _evaluate_against_existing(
             return
         # 陈旧记录：忽略，继续按当前目标目录核查
 
+    # 1b) 同字节跨番号兜底：候选严格大于 50 MiB（AD_VIDEO_MAX_BYTES）且历史库存在同字节但
+    #     number_key 不同的有番号记录时，hold 人工复核；同 number_key 分集/片段不触发。
+    size = int(winner.get("size") or winner.get("size_bytes") or 0)
+    win_nk = number_key(str(winner.get("number") or ""))
+    if size > int(config_module.AD_VIDEO_MAX_BYTES) and win_nk and history_db is not None:
+        finder = getattr(history_db, "find_by_size", None)
+        size_rows = finder(size) if callable(finder) else []
+        possible: list[dict] = []
+        seen_possible: set[tuple[str, str, int]] = set()
+        for rec in size_rows or []:
+            rnum = str(rec.get("number") or "").strip()
+            if not rnum or rec.get("action") == "hold":
+                continue
+            rnk = number_key(rnum)
+            if not rnk or rnk == win_nk:
+                continue
+            rec_size = int(rec.get("size_bytes") or 0)
+            rpath = str(rec.get("target_path") or "")
+            dedup_key = (rnum, rpath, rec_size)
+            if dedup_key in seen_possible:
+                continue
+            seen_possible.add(dedup_key)
+            possible.append({
+                "number": rec.get("number"),
+                "target_path": rec.get("target_path"),
+                "size_bytes": rec_size,
+            })
+        if possible:
+            winner["action"] = "hold"
+            winner["reason"] = "possible_duplicate_same_size"
+            winner["possible_duplicates"] = possible
+            return
+
     # 2) 目标目录既有归档碰撞（历史库没有或陈旧）
     folder_rel = winner["folder_rel"]
     pinfo = existing_parents.get(winner.get("parent_rel")) or {"exists": False, "items": {}}
@@ -975,20 +1016,22 @@ def build_plan(
             continue
         if r.get("action") == "hold":
             continue
-        key = r.get("content_key") or content_key(r.get("number"), r.get("extra"), r.get("part"))
+        # 始终按当前 number_key 规则重算 content_key，避免外部传入旧格式 content_key。
+        key = content_key(r.get("number"), r.get("extra"), r.get("part"))
         r["content_key"] = key
         by_content[key].append(r)
         if r.get("part") is not None or r.get("extra"):
-            split_candidates[str(r["number"])].append(r)
+            split_key = number_key(str(r["number"])) or str(r["number"])
+            split_candidates[split_key].append(r)
 
     duplicate_groups: list[dict] = []
     split_groups: list[dict] = []
     subtitle_donations: list[dict] = []
 
-    for number, entries in sorted(split_candidates.items()):
+    for split_key, entries in sorted(split_candidates.items()):
         if len(entries) > 1:
             split_groups.append({
-                "number": number,
+                "number": str(entries[0].get("number") or ""),
                 "entries": [{"path": e["path"], "name": e["name"], "size": e["size"],
                              "part": e.get("part"), "extra": e.get("extra"),
                              "target_name": e.get("target_name"), "content_key": e.get("content_key")}

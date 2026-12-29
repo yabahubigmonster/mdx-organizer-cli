@@ -231,6 +231,26 @@ def audit_public(a: dict) -> dict:
         {"index": i, "GiB": it.get("GiB")}
         for i, it in enumerate(res.get("below_threshold") or [], 1)
     ]
+    if isinstance(res.get("dup_size"), dict):
+        ds = dict(res["dup_size"])
+        groups_out = []
+        for g in ds.get("groups") or []:
+            go = {
+                "size_bytes": g.get("size_bytes"),
+                "numbers": list(g.get("numbers") or []),
+            }
+            if "rows" in g:
+                go["rows"] = [
+                    {"number": r.get("number"), "size_bytes": r.get("size_bytes")}
+                    for r in (g.get("rows") or [])
+                ]
+            if "row_count" in g:
+                go["row_count"] = g.get("row_count")
+            groups_out.append(go)
+        ds["groups"] = groups_out
+        if "group_count" in ds:
+            ds["group_count"] = len(groups_out)
+        res["dup_size"] = ds
     return res
 
 
@@ -283,6 +303,109 @@ def prune_public(res: dict) -> dict:
         (safe_error(e).replace(root, "已隐藏") if root else safe_error(e))
         for e in (out.get("errors") or [])
     ]
+    return out
+
+
+def find_public(res: dict[str, Any]) -> dict[str, Any]:
+    """find 隐私视图：隐藏全部路径/目录名/文件名/历史目标明细，保留查询、计数、体积与状态。"""
+    out: dict[str, Any] = {
+        "generated_at": res.get("generated_at"),
+        "number_query": res.get("number_query"),
+        "number_keys": list(res.get("number_keys") or []),
+        "history_enabled": bool(res.get("history_enabled")),
+        "history_matches": [
+            {
+                "index": i,
+                "size_bytes": row.get("size_bytes"),
+                "part": row.get("part"),
+                "version_tier": row.get("version_tier"),
+                "cloud_status": row.get("cloud_status"),
+            }
+            for i, row in enumerate(res.get("history_matches") or [], 1)
+        ],
+        "scan_used": bool(res.get("scan_used")),
+        "directories": [
+            {
+                "index": i,
+                "in_history": bool(d.get("in_history")),
+                "file_count": int(d.get("file_count") or 0),
+                "total_bytes": int(d.get("total_bytes") or 0),
+                "files": [
+                    {
+                        "index": j,
+                        "size": int(f.get("size") or 0),
+                        "kind": f.get("kind"),
+                    }
+                    for j, f in enumerate(d.get("files") or [], 1)
+                ],
+            }
+            for i, d in enumerate(res.get("directories") or [], 1)
+        ],
+        "loose_files": [
+            {
+                "index": i,
+                "size": int(f.get("size") or 0),
+                "kind": f.get("kind"),
+            }
+            for i, f in enumerate(res.get("loose_files") or [], 1)
+        ],
+        "total_files": int(res.get("total_files") or 0),
+        "total_bytes": int(res.get("total_bytes") or 0),
+        "errors": [safe_error(e) for e in (res.get("errors") or [])],
+    }
+    return out
+
+
+def purge_public(res: dict[str, Any]) -> dict[str, Any]:
+    """purge 隐私视图：隐藏 dest_root、全部路径/名称/目录名/历史明细，保留统计与原因。"""
+    out = dict(res or {})
+
+    def _file_items(items: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "index": i,
+                "size": int(x.get("size") or 0),
+                "kind": x.get("kind"),
+            }
+            for i, x in enumerate(items or [], 1)
+            if isinstance(x, dict)
+        ]
+
+    out.pop("dest_root", None)
+    out.pop("path_rel", None)
+    out["targets"] = _file_items(out.get("targets"))
+    out["removed"] = _file_items(out.get("removed"))
+    out["already_absent"] = _file_items(out.get("already_absent"))
+    out["target_dirs"] = [
+        {"index": i} for i, _ in enumerate(out.get("target_dirs") or [], 1)
+    ]
+    out["removed_folders"] = [
+        {"index": i} for i, _ in enumerate(out.get("removed_folders") or [], 1)
+    ]
+    out["skipped"] = [
+        {
+            "index": i,
+            "kind": s.get("kind") if isinstance(s, dict) else None,
+            "reason": s.get("reason") if isinstance(s, dict) else "未知",
+        }
+        for i, s in enumerate(out.get("skipped") or [], 1)
+    ]
+    out["failed"] = [
+        {
+            "index": i,
+            "kind": f.get("kind") if isinstance(f, dict) else None,
+            "error": safe_error(f.get("error") or "") if isinstance(f, dict) else safe_error(f),
+        }
+        for i, f in enumerate(out.get("failed") or [], 1)
+    ]
+    out["history_removed"] = [
+        {"index": i} for i, _ in enumerate(out.get("history_removed") or [], 1)
+    ]
+    if out.get("history_backup"):
+        out["history_backup"] = "已隐藏"
+    if out.get("run_dir"):
+        out["run_dir"] = "已隐藏"
+    out["errors"] = [safe_error(e) for e in (out.get("errors") or [])]
     return out
 
 
@@ -396,6 +519,8 @@ def build_plan_report(plan: dict) -> str:
             f"原路径={it.get('path')} | 新目标={it.get('new_target')}"
         )),
         "## 人工复核",
+        "",
+        "- 原因说明：`possible_duplicate_same_size` = 同字节跨番号疑似重复（大小严格大于 50 MiB 且历史库存在同字节但不同归一番号的记录），需人工核对后再处置；本工具对该行不归档、不删除、不替换。",
         "",
         _md_lines([r for r in (plan.get("rows") or []) if r.get("action") == "hold"], lambda i, r: (
             f"#{i} | 原因={r.get('reason')} | 大小={int(r.get('size') or 0) / 1024 ** 3:.3f} GiB | 路径={r.get('path')}"

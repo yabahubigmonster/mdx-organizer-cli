@@ -40,7 +40,7 @@ FFPROBE_AUTO = "auto"
 BUNDLED_FFPROBE_DIR = Path(__file__).resolve().parent.parent / "tools" / "ffprobe"
 FOLDER_VERSION_LABELS = ("LTX", "破解", "流出", "无码", "有码")
 NAMING_MODEL = "mdx-standard-v1"
-PLAN_VERSION = 16
+PLAN_VERSION = 17
 REPAIR_VERSION = 1
 # 计划执行绑定字段：apply/repair 必须使用与生成计划时一致的这些配置。
 EXECUTION_CONFIG_KEYS = (

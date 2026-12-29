@@ -36,6 +36,8 @@ COMMAND_LABELS: dict[str, str] = {
     "doctor": "浅层只读体检",
     "audit": "只读巡检已整理目录",
     "prune-small": "已整理目录低体积视频清理",
+    "find": "按番号定位已整理文件",
+    "purge": "已整理目录定向删除",
     "history": "查看历史库",
     "history-import": "回填历史库",
     "history-rebuild": "重建历史库",
@@ -57,7 +59,7 @@ STATUS_LABELS: dict[str, str] = {
 }
 
 # 自带运行目录的命令：摘要写到 <run_dir>/summary.json|md；其余命令写到 <runs_dir>/_summaries/
-_RUN_DIR_COMMANDS = frozenset({"plan", "apply", "organize", "repair"})
+_RUN_DIR_COMMANDS = frozenset({"plan", "apply", "organize", "repair", "purge"})
 
 # 完整报告命令（A 类）：成功时也打印任务总结块并落盘 summary.json/md。
 # 其余轻量命令（B 类：status/history/parse/privacy/folder-rule/config-*/tgto-groups）
@@ -72,6 +74,7 @@ FULL_REPORT_COMMANDS: frozenset[str] = frozenset({
     "doctor",
     "audit",
     "prune-small",
+    "purge",
     "history-import",
     "history-rebuild",
 })

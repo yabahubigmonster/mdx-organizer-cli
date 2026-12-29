@@ -57,6 +57,7 @@ def _run_selftest_in(home: Path) -> int:
     from .cases_history_extra import _run_history_cli_test, _run_history_extra_test
     from .cases_locking_scanner import _run_locking_test, _run_scanner_test
     from .cases_naming import _run_naming_cases_test
+    from .cases_number_normalize import _run_number_normalize_test
     from .cases_openlist_http import _run_openlist_http_test
     from .cases_plan import _run_path_category_plan_test
     from .cases_privacy import (
@@ -69,6 +70,7 @@ def _run_selftest_in(home: Path) -> int:
         _run_token_security_test,
     )
     from .cases_probe import _run_ffprobe_resolution_test, _run_spec_probe_test
+    from .cases_purge_find import _run_purge_find_test
     from .cases_rebuild_snapshot import _run_rebuild_snapshot_test
     from .cases_redirect_safety import _run_redirect_safety_test
     from .cases_repair import _run_repair_cli_test, _run_repair_test
@@ -154,6 +156,8 @@ def _run_selftest_in(home: Path) -> int:
         _run_sigterm_handler_test,
         _run_verifier_test,
         _run_audit_prune_cli_test,
+        _run_purge_find_test,
+        _run_number_normalize_test,
         _run_repair_test,
         _run_repair_cli_test,
         _run_locking_test,
@@ -178,6 +182,7 @@ def _run_selftest_in(home: Path) -> int:
         "_run_threshold_cli_test",
         "_run_verifier_test",
         "_run_audit_prune_cli_test",
+        "_run_number_normalize_test",
     }
     _real_ad_value = _config_module.AD_VIDEO_MAX_BYTES
     for test in tests:

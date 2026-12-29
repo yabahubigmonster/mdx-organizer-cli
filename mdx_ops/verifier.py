@@ -8,10 +8,12 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from . import config as config_module
 from .config import Config
 from .history import _sqlite_backup_snapshot, _unique_db_backup
 from .naming import (
     VIDEO_EXTS,
+    number_key,
     split_ext,
     split_subtitle_ext,
     subtitle_remainder_for_video,
@@ -21,6 +23,56 @@ from .privacy import scrub_secrets
 from .scanner import scan_ltx_root
 
 GIB = 1024 ** 3
+
+
+def find_duplicate_size_groups(
+    rows: list[dict],
+    *,
+    min_exclusive_size: int | None = None,
+    include_paths: bool = True,
+) -> list[dict]:
+    """找出同字节（严格大于阈值，默认 AD_VIDEO_MAX_BYTES）但 `number_key` 不同的分组。
+
+    - 无番号行与 hold 行不参与；同 `number_key` 的不同分集/片段（同 size）不触发；
+    - `include_paths=True` 时 rows 含 number/target_path/target_name/size_bytes（本地展示）；
+      `include_paths=False` 时只含 size_bytes/numbers/row_count（不含路径与文件名）。
+    """
+    threshold = int(config_module.AD_VIDEO_MAX_BYTES if min_exclusive_size is None else min_exclusive_size)
+    by_size: dict[int, dict[str, list[dict]]] = {}
+    for r in rows or []:
+        num = str(r.get("number") or "").strip()
+        if not num or r.get("action") == "hold":
+            continue
+        try:
+            size = int(r.get("size_bytes", r.get("size", 0)) or 0)
+        except (TypeError, ValueError):
+            continue
+        if size <= threshold:
+            continue
+        nk = number_key(num)
+        if not nk:
+            continue
+        tname = str(r.get("target_name") or "")
+        tpath = str(r.get("target_path") or "")
+        if not tname and tpath:
+            tname = tpath.replace("\\", "/").rsplit("/", 1)[-1]
+        by_size.setdefault(size, {}).setdefault(nk, []).append({
+            "number": num, "target_path": tpath, "target_name": tname, "size_bytes": size,
+        })
+
+    groups: list[dict] = []
+    for size in sorted(by_size):
+        nk_map = by_size[size]
+        if len(nk_map) < 2:
+            continue
+        all_rows = [item for nk in sorted(nk_map) for item in nk_map[nk]]
+        all_rows.sort(key=lambda x: (x["number"], x["target_path"]))
+        numbers = sorted({x["number"] for x in all_rows})
+        if include_paths:
+            groups.append({"size_bytes": size, "numbers": numbers, "rows": all_rows})
+        else:
+            groups.append({"size_bytes": size, "numbers": numbers, "row_count": len(all_rows)})
+    return groups
 
 
 def now_iso():

@@ -247,10 +247,41 @@ def version_label_from_tier(tier: int) -> str:
     return {5: "ltx", 4: "cracked", 3: "leaked", 2: "uncensored"}.get(int(tier or 0), "youma")
 
 
+def number_key(number: str) -> str:
+    """内部番号归一键：「系列 + 数字值」，如 `259LUXU-0254` / `LUXU-254` → `LUXU-254`。
+
+    - 去空白转大写，按最后一个 `-` 或 `_` 拆左右两段；右段必须全数字，左段去开头数字前缀后
+      须为以字母开头的字母数字/连字符段（如 `259LUXU`→`LUXU`、`91CM`→`CM`、`T28`→`T28`）。
+    - 左段全数字（如 `120115_318`）或非标准分隔格式回退大写原串；纯数字/空串原样返回。
+    - 无分隔的拼接写法（如 `abp146`）先借 `parse_media_name` 补分隔再按同一规则归一。
+    """
+    s = re.sub(r"\s+", "", str(number or "")).upper()
+    if not s or s.isdigit():
+        return s
+    sep = max(s.rfind("-"), s.rfind("_"))
+    if sep < 0:
+        if re.fullmatch(r"(?:\d+)?[A-Z]{2,}\d+", s):
+            parsed = parse_media_name(f"{s}.mp4") or {}
+            pn = str(parsed.get("number") or "").strip().upper()
+            if pn and pn != s:
+                return number_key(pn)
+        return s
+    left, right = s[:sep], s[sep + 1:]
+    if not right.isdigit():
+        return s
+    series = re.sub(r"^\d+", "", left)
+    if not series or not re.fullmatch(r"[A-Z][A-Z0-9-]*", series):
+        return s
+    return f"{series}-{int(right)}"
+
+
 def content_key(number, extra=None, part=None) -> str:
-    """判重身份键：只由番号 + extra(FLAB 片段) + 分集 part 决定，不含版本/字幕/分辨率。"""
+    """判重身份键：归一番号（number_key）+ extra(FLAB 片段) + 分集 part；number 为空返回 ''。"""
+    n = "" if number in (None, "") else number_key(str(number))
+    if not n:
+        return ""
     p = None if part in (None, "") else (int(part) if str(part).isdigit() else str(part))
-    return f"{str(number or '')}|{str(extra or '')}|{'' if p is None else p}"
+    return f"{n}|{str(extra or '')}|{'' if p is None else p}"
 
 
 def _consume_token(tok: str, sep: str, attrs: dict, version_parts: list[str]):
@@ -674,6 +705,28 @@ def folder_name_for(number: str, *, mosaic: str = "", subtitle: bool = False, **
     分辨率与分集号 -cdN 只留在文件名里，避免重探分辨率或分集导致目录反复改名。
     """
     return f"{number}{mosaic or ''}{'-C' if subtitle else ''}"
+
+
+def number_match_keys(text: str) -> set[str]:
+    """生成番号匹配键：统一基于 `number_key`（大写去空白原串、解析番号及其 `number_key`、`number_key(raw)`）。"""
+    compact = re.sub(r"\s+", "", str(text or "")).upper()
+    if not compact:
+        return set()
+    keys = {compact, number_key(compact)}
+    parsed = parse_media_name(f"{compact}.mp4") or {}
+    parsed_number = parsed.get("number")
+    if parsed_number:
+        pnum = str(parsed_number).upper()
+        keys.add(pnum)
+        keys.add(number_key(pnum))
+    return keys
+
+
+def numbers_match(a: str, b: str) -> bool:
+    """两个番号写法是否匹配：number_match_keys 有交集即视为同一番号。"""
+    keys_a = number_match_keys(a)
+    keys_b = number_match_keys(b)
+    return bool(keys_a and keys_b and (keys_a & keys_b))
 
 
 def is_split_group(entries: list[dict]) -> bool:

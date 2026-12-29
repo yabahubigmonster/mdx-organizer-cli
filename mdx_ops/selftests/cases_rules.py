@@ -299,7 +299,7 @@ def _run_priority_rules_test(check):
 
 
 def _run_history_db_test(check):
-    """历史库 v2：内容身份、五档/分辨率/字幕/大小比较、替换、字幕保护、v1 迁移备份。"""
+    """历史库 v3：归一身份、五档/分辨率/字幕/大小比较、替换、字幕保护、v1 迁移备份。"""
     import gc
     import sqlite3
 
