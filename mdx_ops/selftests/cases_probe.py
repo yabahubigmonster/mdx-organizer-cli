@@ -265,11 +265,13 @@ def _run_spec_probe_test(check):
         check(su1["unknown"] == 2 and by_u["ABC-999.mp4"]["probe_status"] == "unknown"
               and by_u["ABC-999.mp4"]["target_name"] == "ABC-999.mp4"
               and by_u["ABC-999.mp4"]["action"] == "hold"
-              and by_u["ABC-999.mp4"]["reason"] == "resolution_probe_unknown"
+              and by_u["ABC-999.mp4"]["reason"] == "probe_timeout"
+              and by_u["ABC-999.mp4"]["probe_error_kind"] == "probe_timeout"
               and by_u["ABC-888-C.mp4"]["target_name"] == "ABC-888-C.mp4"
               and by_u["ABC-888-C.mp4"]["action"] == "hold"
-              and by_u["ABC-888-C.mp4"]["reason"] == "resolution_probe_unknown",
-              f"探测失败应不输出分辨率/保留原 C/标 hold 交人工: {su1}")
+              and by_u["ABC-888-C.mp4"]["reason"] == "probe_timeout"
+              and by_u["ABC-888-C.mp4"]["probe_error_kind"] == "probe_timeout",
+              f"探测超时应不输出分辨率/保留原 C/标 hold 并归因 probe_timeout: {su1}")
         rows_u2 = classify_rows(snap_u, 0, cfg.to_public_dict())
         su2 = probe_rows(rows_u2, None, cfg, cache=SpecCache(str(cache_u_path)), probe_fn=fake_unknown)
         check(su2["cache_hits"] == 2 and su2["probed"] == 0 and su2["cache_unknown_hits"] == 2

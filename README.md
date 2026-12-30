@@ -1,6 +1,6 @@
 # MDx整理工具
 
-版本：**1.10.0-beta.1**（预览版）
+版本：**1.11.0-beta.1**（预览版）
 
 本地 Python 命令行整理工具，同时以 Agent 技能包（`mdx-organizer`）分发：主力与默认流程是 `backend="openlist"` 网盘整理（通过 OpenList HTTP API 整理网盘视频番号、去重并归档）；另附带默认关闭的本地直连附属功能（须显式 `backend="local"`，使用 `LocalClient` 整理本机目录，删除走系统回收站，不连接 OpenList、不使用云盘令牌）。每条命令执行一遍就退出——不常驻后台、不需要另装数据库服务，只用设备自带的 Python 3.10+ 标准库和随包内置的 `ffprobe`。
 
@@ -71,7 +71,7 @@ python mdx_tool.py doctor --config D:\mdx_local_config.json
 
 - **路径与隔离规则**：`source_root`/`dest_root` 必填，`failed_root` 可空；三者必须是本机原生绝对路径、解析符号链接后互不嵌套且不相同，拒绝文件系统根（`/`、`C:\`）、`..` 段、空/`.` 和 UNC/网络路径（`\\server\share`，v1 不支持）。内部统一为规范 posix 形式（Windows 如 `C:/...`，盘符大写；比较大小写不敏感）。
 - **本地默认路径（未显式指定时）**：`history_db` 为 `~/.config/mdx-tool/mdx_history_local.sqlite3`，`spec_cache` 为 `~/.config/mdx-tool/spec_cache_local.json`，`runs_dir` 默认工具安装目录下 `runs-local/`（任务总结摘要回落目录一致）。`local_trash_dir` 与自建回收目录已移除；旧配置残留 `local_trash_dir` 按未知字段忽略（保存配置时清理），不启用任何自建回收目录。
-- **双向隔离**：`LocalClient` 每次文件系统操作都强制路径位于三个根白名单内（含经父目录符号链接逃逸检查）并受 `excluded_paths`/`exclude_names` 约束。本地模式永不创建 `OpenListClient`、不联网、不解密也不读取 `OPENLIST_TOKEN` 或 `base_url`；`OPENLIST_*` 路径/URL 环境变量覆盖不生效。历史库建 `mdx_meta` 表记录 `backend`（不升 schema 3；无 meta 的旧库视为 `openlist`）：本地库给网盘配置用、或云盘库给本地配置用都会抛清晰 `ConfigError` 拒绝，且在任何迁移/清空/写入之前拦截。计划（`plan_version=18`）与 `repair` 计划均绑定 `backend`，云盘计划不能被本地配置 `apply`，反之亦然。本地模式不触发 TgtoDrive 同步钩子，`tgto-groups` 在本地模式直接拒绝。
+- **双向隔离**：`LocalClient` 每次文件系统操作都强制路径位于三个根白名单内（含经父目录符号链接逃逸检查）并受 `excluded_paths`/`exclude_names` 约束。本地模式永不创建 `OpenListClient`、不联网、不解密也不读取 `OPENLIST_TOKEN` 或 `base_url`；`OPENLIST_*` 路径/URL 环境变量覆盖不生效。历史库建 `mdx_meta` 表记录 `backend`（不升 schema 3；无 meta 的旧库视为 `openlist`）：本地库给网盘配置用、或云盘库给本地配置用都会抛清晰 `ConfigError` 拒绝，且在任何迁移/清空/写入之前拦截。计划（`plan_version=19`）与 `repair` 计划均绑定 `backend`，云盘计划不能被本地配置 `apply`，反之亦然。本地模式不触发 TgtoDrive 同步钩子，`tgto-groups` 在本地模式直接拒绝。
 - **文件移动与整理规则**：`move`/`rename` 目标已存在时报错绝不覆盖（对齐 `overwrite=False`）；同盘优先 `os.rename`，跨设备（EXDEV）时检查剩余空间 → 复制到目标目录 `.mdx_tmp_*` 临时名并 fsync/校验大小 → 原子无覆盖落位 → 删除源文件，中途失败清理临时文件并保留源。
 - **删除一律走系统回收站（`mdx_ops/system_trash.py`）**：整理淘汰/附属文件回收、`prune-small`、`purge` 都调用系统回收站，**绝不静默永久删除源文件**；只有确实为空的目录才直接 `os.rmdir`（无内容可丢），非空目录整目录进回收站。任何回收站不可用、容量不足、权限不足或操作失败都会抛错保留源文件（`purge`/`prune-small`/整理复核仅在确认条目消失后才同步删除历史库对应记录，失败项不删历史）。工具不自动清空系统回收站、不管理回收站内部内容；用户在系统里手动清空回收站等于永久删除，需自行注意。
   - **Windows 回收站边界与预检**：Windows 每卷回收站有容量上限（默认约为卷容量的 5%，注册表 `MaxCapacity`（MB）或组策略 `RecycleBinSize`（百分比）可改）；U 盘/可移动盘（`DRIVE_REMOVABLE`）、网络映射/UNC（`DRIVE_REMOTE`）、光驱、卷回收站被关闭（`NukeOnDelete=1`）或被组策略禁用（`NoRecycleFiles=1`、`RecycleBinSize=0`）时，删除不会进回收站。工具在删除任何项前逐项做预检：目录先递归统计总大小与文件数（不跟随符号链接目录/reparse point），检查 `GetDriveTypeW == DRIVE_FIXED`、卷 GUID 对应注册表 `NukeOnDelete`/`MaxCapacity`、`HKCU`/`HKLM` 组策略与 `SHQueryRecycleBinW` 当前占用；`used + item_size + 4096*file_count >= cap`（含边界相等）即拒绝并报中文原因保留文件（提示可清空回收站或调大容量后重试）。通过后用 `SHFileOperationW`（`FO_DELETE`，`pFrom` 为完整绝对路径双 NUL 结尾，flags = `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT`，不含 `FOF_WANTNUKEWARNING`），校验返回码 0、未中止、源路径已消失；事后复核 `SHQueryRecycleBinW` 统计增长，若源消失而统计未增长则显式上报「未能确认进入回收站，可能已被永久删除」（此极端情况无法自动回滚，仅在结果/汇总告警）。另外，Windows 资源管理器原生行为在文件过大/回收站满时会提示后永久删除，而本工具预检后不放行此类删除，工具层面绝不主动走永久删除回退。
@@ -103,13 +103,13 @@ python mdx_tool.py doctor --config D:\mdx_local_config.json
 | `privacy` | 开启/关闭持久隐私模式（只影响输出） |
 | `folder-rule` | 管理"文件夹 → 版本"规则（`list` / `add` / `remove`；版本强制覆盖指定文件夹及其全部子目录内的文件，整理后仅指定的文件夹本身保留不删除、其空子文件夹按普通空目录清理；规则按相对路径隔离、不误伤同名嵌套目录，详见使用说明） |
 | `config-threshold` | 持久设置/关闭可选低阈值剔除：`--below-gib <GiB>` 或 `--off` 二选一（只改 `threshold_bytes` 一个字段，其他字段不动，保存前自动备份） |
-| `selftest` | 离线自测（1991 项，不联网、不改云盘与本地业务数据） |
+| `selftest` | 离线自测（2183 项，不联网、不改云盘与本地业务数据） |
 
 **阈值说明（2026-12-26 拆分）**
 
 - **固定广告小视频剔除**：恒定 50 MiB（`AD_VIDEO_MAX_BYTES = 52428800` 字节），不可配置、不可关闭。待整理目录里任何视频（含假番号/失败前缀/本应 hold）严格小于 50 MiB 时最优先 `action=trash`、`reason=below_ad_threshold`；非视频不受影响。计划/执行报告与任务总结独立列出「广告小视频剔除（固定 50 MiB）」。
 - **可选低阈值剔除**：`threshold_bytes` 默认 `0`（关闭）；可用 `config-threshold --below-gib <GiB>` 持久开启（或 `--off` 关闭），或 `plan`/`organize`/`apply` 单次 `--below-gib FLOAT` 覆盖（`0` 关闭，不写配置）。启用后体积严格小于阈值的视频 `reason=below_threshold`；同时命中固定广告只记广告，不重复统计。`audit` 保持原语义，用 `threshold_bytes` 统计 `LTX` 下低于阈值的目录。
-- 旧计划（`plan_version<=17`）被拒，当前 `plan_version=18`（17 起因判重身份键语义变更作废，18 起新增 `backend` 执行绑定；旧计划需重新 `plan`）。
+- 旧计划（`plan_version<=18`）被拒，当前 `plan_version=19`（17 起因判重身份键语义变更作废，18 起新增 `backend` 执行绑定，19 起规格探测失败原因细分与前缀协议扩展；旧计划需重新 `plan`）。
 
 **番号身份归一、历史库 schema 3 与同字节跨番号复核（2026-12-30）**
 

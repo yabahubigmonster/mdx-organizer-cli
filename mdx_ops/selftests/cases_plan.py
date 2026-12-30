@@ -222,14 +222,14 @@ def _run_path_category_plan_test(check):
           f"待回收番号清单异常: {plan['trash_numbered_videos']}")
     check(s.get("replacement_count") == 1 and len(plan.get("replaced_numbered_videos") or []) == 1,
           f"旧档替换汇总异常: {s.get('replacement_count')}")
-    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 18
-          and PLAN_VERSION == 18 and "ltx_source_folders" not in plan,
-          "计划应标记 plan_version=18 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
+    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 19
+          and PLAN_VERSION == 19 and "ltx_source_folders" not in plan,
+          "计划应标记 plan_version=19 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
     from ..executor import validate_plan_compatibility
     from ..openlist import FatalAbort
     try:
-        validate_plan_compatibility(dict(plan, plan_version=14), cfg)
-        check(False, "plan_version=14 的旧计划应被 apply 拒绝")
+        validate_plan_compatibility(dict(plan, plan_version=18), cfg)
+        check(False, "plan_version=18 的旧计划应被 apply 拒绝")
     except FatalAbort as exc:
         check("plan_version" in str(exc) and "重新生成计划" in str(exc),
               f"旧计划拒绝信息应提示重新生成计划: {exc}")

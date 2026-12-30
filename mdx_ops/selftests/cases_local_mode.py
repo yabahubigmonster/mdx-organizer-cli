@@ -221,8 +221,8 @@ def _config_validation_tests(check, base: Path):
           "本地模式 exclude_names/is_excluded/LocalClient 排除路径拦截一致生效")
 
     # 旧配置不读本地目录语义，to_public_dict/EXECUTION_CONFIG_KEYS 绑定 backend
-    check("backend" in EXECUTION_CONFIG_KEYS and PLAN_VERSION == 18 and "backend" in local_cfg.to_public_dict(),
-          "EXECUTION_CONFIG_KEYS 必须含 backend 且 PLAN_VERSION=18")
+    check("backend" in EXECUTION_CONFIG_KEYS and PLAN_VERSION == 19 and "backend" in local_cfg.to_public_dict(),
+          "EXECUTION_CONFIG_KEYS 必须含 backend 且 PLAN_VERSION=19")
 
 
 def _write_raw(root: Path, name: str, data: dict) -> Path:
@@ -641,8 +641,8 @@ def _cli_and_e2e_body(check, ebase: Path, cfgp: Path, cfg: Config, src: Path, ds
     check(rc_plan == 0 and plan_file.exists(), f"本地 plan 应生成计划文件：rc={rc_plan} err={err_plan[:120]}")
     if plan_file.exists():
         pdoc = json.loads(plan_file.read_text(encoding="utf-8"))
-        check(pdoc.get("plan_version") == 18 and pdoc.get("config", {}).get("backend") == "local",
-              "本地计划记录 backend 与 plan_version=18")
+        check(pdoc.get("plan_version") == 19 and pdoc.get("config", {}).get("backend") == "local",
+              "本地计划记录 backend 与 plan_version=19")
         rc_apply, _oa, err_apply, _ = _invoke(["apply", str(plan_file), "--config", str(cfgp), "--yes"])
         check(rc_apply == 0 and len(list(dst.rglob("WXYZ-009*.mp4"))) == 1,
               f"本地 apply 应能执行本地计划：rc={rc_apply} err={err_apply[:160]}")
@@ -650,9 +650,9 @@ def _cli_and_e2e_body(check, ebase: Path, cfgp: Path, cfg: Config, src: Path, ds
         bad_backend_doc = {**pdoc, "config": {**pdoc["config"], "backend": "openlist"}}
         check(_raises(FatalAbort, lambda: validate_plan_compatibility(bad_backend_doc, cfg)),
               "云盘 backend 配置/计划不能 apply 本地计划（backend 绑定拒绝）")
-        bad_ver_doc = {**pdoc, "plan_version": 17}
+        bad_ver_doc = {**pdoc, "plan_version": 18}
         check(_raises(FatalAbort, lambda: validate_plan_compatibility(bad_ver_doc, cfg)),
-              "旧 plan_version=17 计划被拒绝")
+              "旧 plan_version=18 计划被拒绝")
 
     # 用本地计划（即便路径相同，仅 backend 改成 openlist）验证反向绑定
     local_pub = cfg.to_public_dict()

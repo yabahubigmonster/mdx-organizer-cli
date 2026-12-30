@@ -160,7 +160,7 @@ def _run_cli_e2e_test(check):
             ])
             plan_path = run_dir / "plan.json"
             plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.exists() else {}
-            check(rc == 0 and plan.get("plan_version") == 18 and plan_path.exists()
+            check(rc == 0 and plan.get("plan_version") == 19 and plan_path.exists()
                   and "ltx_source_folders" not in plan
                   and (run_dir / "plan.csv").exists() and (run_dir / "report.md").exists(),
                   f"plan 应成功生成计划三件套: rc={rc} err={err[:200]!r}")

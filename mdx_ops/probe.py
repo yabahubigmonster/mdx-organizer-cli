@@ -35,6 +35,49 @@ from .planner import is_below_ad_video, is_below_threshold_video
 from .privacy import scrub_secrets
 
 CACHE_SCHEMA = 2
+# 探测失败的 8 类 reason（与 failed_marker / planner 的失败前缀及中文标签一一对应）。
+# resolution_probe_unknown 仅作兜底；缓存 schema 仍为 2，旧缓存缺 error_kind 时按 error 文本重分类。
+PROBE_ERROR_REASONS: tuple[str, ...] = (
+    "not_video_container",
+    "no_video_stream",
+    "probe_invalid_data",
+    "probe_timeout",
+    "probe_missing_raw_url",
+    "probe_network_error",
+    "probe_tool_error",
+    "resolution_probe_unknown",
+)
+
+# 仅收录「确定不是视频」的容器/归档/图片魔数；未命中一律交给 ffprobe，绝不做否定推断。
+# 以下常见视频/流媒体头故意不收录：
+# - EBML 1A 45 DF A3：MKV/WebM 容器；
+# - RIFF....AVI ：AVI 容器（RIFF 同时被 WAV/WebP 使用，必须看 offset 8，不能只匹配 RIFF）；
+# - FLV、MPEG-PS 00 00 01 BA、MPEG-TS 0x47（步长 188）、ISO BMFF offset 4 的 ftyp：均为视频封装；
+# - MPEG 音频帧/ID3 等音频头：可能是纯音频或音视频混流，交 ffprobe 判流类型（纯音频归 no_video_stream）。
+NON_VIDEO_MAGICS: dict[str, bytes] = {
+    "rar5": bytes.fromhex("52 61 72 21 1A 07 01 00"),
+    "rar4": bytes.fromhex("52 61 72 21 1A 07 00"),
+    "zip": b"PK\x03\x04",
+    "7z": bytes.fromhex("37 7A BC AF 27 1C"),
+    "gzip": bytes.fromhex("1F 8B 08"),
+    "bzip2": b"BZh",
+    "xz": bytes.fromhex("FD 37 7A 58 5A 00"),
+    "zstd": bytes.fromhex("28 B5 2F FD"),
+    "lz4": bytes.fromhex("04 22 4D 18"),
+    "jpeg": bytes.fromhex("FF D8 FF"),
+    "png": bytes.fromhex("89 50 4E 47 0D 0A 1A 0A"),
+    "gif": b"GIF87a",
+    "bmp": b"BM",
+    "pdf": b"%PDF-",
+    "ole": bytes.fromhex("D0 CF 11 E0 A1 B1 1A E1"),
+}
+# 同一格式的其他合法起始魔数：(返回的统一魔数名, 字节签名)。
+_EXTRA_NON_VIDEO_MAGICS: tuple[tuple[str, bytes], ...] = (
+    ("zip", b"PK\x05\x06"),  # ZIP 空归档 EOCD
+    ("zip", b"PK\x07\x08"),  # ZIP spanned / data descriptor 起始
+    ("gif", b"GIF89a"),
+)
+
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_BYTE_BUDGET = 100 * 1024 * 1024
 DEFAULT_MAX_RANGE_BYTES = 16 * 1024 * 1024
@@ -76,6 +119,71 @@ class ProbeError(RuntimeError):
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def detect_non_video_container(head: bytes) -> str | None:
+    """仅根据文件头前 512 字节识别确定非视频容器；未命中或字节过短返回 None。"""
+    if not isinstance(head, (bytes, bytearray, memoryview)):
+        return None
+    data = bytes(head[:512])
+    for name, magic in NON_VIDEO_MAGICS.items():
+        if len(data) >= len(magic) and data.startswith(magic):
+            return name
+    for name, magic in _EXTRA_NON_VIDEO_MAGICS:
+        if len(data) >= len(magic) and data.startswith(magic):
+            return name
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    # ustar 位于 POSIX.1-2001 tar 头偏移 257 处（5 字节），不足 262 字节不匹配。
+    if len(data) >= 262 and data[257:262] == b"ustar":
+        return "tar"
+    return None
+
+
+def classify_probe_error(error: str) -> str:
+    """把 ffprobe / 本地代理 / 解析错误文本归入 8 类探测失败 reason（先命中先返回）。"""
+    text = str(error or "")
+    low = text.lower()
+
+    def has(*tokens: str) -> bool:
+        return any(tok.lower() in low for tok in tokens)
+
+    # a-c：显式语义标记优先（not_video_container 可能由远程嗅探覆盖或前缀文本携带）。
+    if "not_video_container" in low:
+        return "not_video_container"
+    if "no_video_stream" in low:
+        return "no_video_stream"
+    if "missing_raw_url" in low:
+        return "probe_missing_raw_url"
+    # d：超时（须在通用工具异常之前，ffprobe_timeout 归探测超时）。
+    if has("ffprobe_timeout", "timeouterror", "timeout", "timed out"):
+        return "probe_timeout"
+    # e：网络 / 上游读取失败（含代理 HTTP 4xx/5xx 透传给 ffprobe 的 Server returned 文本）。
+    if (has(
+        "upstream_", "upstream_http", "http error", "httperror", "byte_budget_exhausted",
+        "too_many_requests", "range_not_satisfiable", "upstream_error", "upstream_status",
+        "upstream_too_many_redirects", "upstream_content_range_mismatch", "upstream_ignored_range",
+        "connection", "urlerror", "socket", "remotedisconnected", "incompleteread",
+        "brokenpipe", "connectionreset", "server returned 4", "server returned 5",
+        "http 400", "http 401", "http 403", "http 404", "http 408", "http 416", "http 429",
+        "http 500", "http 502", "http 503", "http 504",
+    ) or re.search(r"server returned\s+[45](?:\d{2}|xx)", low)):
+        return "probe_network_error"
+    # f：数据无法解析（须在工具异常前，ffprobe_exit=1 携带 Invalid data found 时归此类）。
+    if has(
+        "invalid data found", "moov atom not found", "could not find codec parameters",
+        "end of file", "error while decoding", "invalid nal", "invalid data",
+    ):
+        return "probe_invalid_data"
+    # g：ffprobe 工具自身缺失、启动/输出或视频参数结构异常。
+    if has(
+        "ffprobe_not_found", "ffprobe_spawn_failed", "ffprobe_invalid_json", "ffprobe_path_empty",
+        "invalid_video_dimensions", "ffprobe_json_not_object", "ffprobe_streams_invalid",
+        "filenotfounderror",
+    ):
+        return "probe_tool_error"
+    # h：无法归类的兜底。
+    return "resolution_probe_unknown"
 
 
 def classify_resolution_detail(width, height) -> tuple[str, str]:
@@ -298,11 +406,14 @@ def parse_ffprobe_json(data: dict) -> dict:
     }
 
 
-def make_unknown_entry(error: str, *, transfer: dict | None = None) -> dict:
+def make_unknown_entry(error: str, *, transfer: dict | None = None,
+                       error_kind: str | None = None) -> dict:
+    kind = classify_probe_error(error) if error_kind is None else str(error_kind)
     return {
         "schema": CACHE_SCHEMA,
         "status": "unknown",
         "error": str(error or "unknown_error")[:300],
+        "error_kind": kind,
         "probed_at": now_iso(),
         "width": None,
         "height": None,
@@ -661,6 +772,15 @@ class LocalRangeProxy:
                 pass
 
 
+def build_ffprobe_cmd(ffprobe_path: str, url: str) -> list[str]:
+    """构造 ffprobe 命令；扩大 probesize/analyzeduration 以覆盖 moov 后置或大头部文件。"""
+    return [
+        str(ffprobe_path), "-v", "error", "-hide_banner",
+        "-probesize", "32M", "-analyzeduration", "10M",
+        "-show_format", "-show_streams", "-of", "json", str(url),
+    ]
+
+
 def run_ffprobe_json(ffprobe_path: str, url: str, timeout: float) -> dict:
     """调用 ffprobe 读取本地代理 URL，返回解析后的 JSON；错误信息不含本地 token URL。"""
     path = str(ffprobe_path or "").strip()
@@ -668,10 +788,7 @@ def run_ffprobe_json(ffprobe_path: str, url: str, timeout: float) -> dict:
         raise ProbeError("ffprobe_path_empty")
     if not (os.path.isfile(path) or _which(path)):
         raise ProbeError("ffprobe_not_found")
-    cmd = [
-        path, "-v", "error", "-hide_banner",
-        "-show_format", "-show_streams", "-of", "json", url,
-    ]
+    cmd = build_ffprobe_cmd(path, url)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         proc = subprocess.Popen(
@@ -707,17 +824,55 @@ def _which(name: str) -> str:
     return shutil.which(name) or ""
 
 
+def _sniff_remote_non_video_magic(raw_url: str, *, timeout: float, auth_origin: str = "",
+                                  token: str = "", limiter: Any = None) -> str | None:
+    """仅在远程 ffprobe 失败后补读前 512 字节嗅探魔数；任何异常静默忽略。"""
+    resp = None
+    try:
+        if limiter is not None:
+            limiter.wait()
+        resp = _open_upstream(
+            raw_url, "bytes=0-511", timeout, auth_origin=auth_origin, token=token,
+        )
+        status = resp.getcode() if hasattr(resp, "getcode") else getattr(resp, "status", None)
+        # 206 为正常 Range；200 表示服务端忽略 Range，只读前 512 字节后立即关闭，绝不整文件读取。
+        # 模拟对象未提供数值状态码时不据此拒绝。
+        if isinstance(status, int) and status not in (200, 206):
+            return None
+        head = resp.read(512)
+        return detect_non_video_container(head)
+    except Exception:
+        return None
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
 def probe_file(client, path: str, *, ffprobe_path: str, size: int | None = None,
                timeout: float = DEFAULT_TIMEOUT_SECONDS, limits: ProbeLimits | None = None) -> dict:
     """探测单个文件（只读）。失败/超时一律返回 unknown 条目，不重试。
 
-    本地直连客户端直接用本机文件路径调用 ffprobe，不创建 LocalRangeProxy、
-    不做 100MB/16 次 Range 预算，也不要求 raw_url；缓存结构保持一致。
+    本地直连客户端先读前 512 字节做非视频魔数识别（命中不调 ffprobe），未命中再用本机文件路径
+    调 ffprobe；远程模式正常成功路径不做预嗅探，仅在 ffprobe/代理失败后补读前 512 字节。
     """
     if getattr(client, "is_local", False):
         local_target = ""
         try:
             local_target = client.local_fs_path(path)
+            head = b""
+            try:
+                with open(local_target, "rb") as fh:
+                    head = fh.read(512)
+            except Exception:
+                head = b""
+            magic = detect_non_video_container(head) if head else None
+            if magic is not None:
+                return make_unknown_entry(
+                    f"not_video_container:{magic}", error_kind="not_video_container",
+                )
             data = run_ffprobe_json(ffprobe_path, local_target, float(timeout))
             parsed = parse_ffprobe_json(data)
             return {
@@ -733,17 +888,19 @@ def probe_file(client, path: str, *, ffprobe_path: str, size: int | None = None,
             msg = scrub_secrets(f"{type(exc).__name__}: {exc}", secrets=[local_target])
             if local_target:
                 msg = msg.replace(local_target, "<local-file>")
-            return make_unknown_entry(msg)
+            error_kind = classify_probe_error(msg)
+            return make_unknown_entry(msg, error_kind=error_kind)
     started = time.monotonic()
-    transfer = {}
+    transfer: dict = {}
     local_url = ""
+    raw_url = ""
+    lim = limits or ProbeLimits(total_timeout=timeout)
     try:
         info = client.get_file_info(path)
         raw_url = str(info.get("raw_url") or info.get("url") or "")
         if not raw_url:
             raise ProbeError("missing_raw_url")
         real_size = int(info.get("size") or size or 0)
-        lim = limits or ProbeLimits(total_timeout=timeout)
         with LocalRangeProxy(
             raw_url, size=real_size, auth_origin=getattr(client, "base", ""),
             token=getattr(client, "token", ""), limiter=getattr(client, "limiter", None), limits=lim,
@@ -779,7 +936,17 @@ def probe_file(client, path: str, *, ffprobe_path: str, size: int | None = None,
                 transfer = proxy.stats()
             except Exception:
                 transfer = {}
-        return make_unknown_entry(msg, transfer=transfer)
+        error_kind = classify_probe_error(msg)
+        # 嗅探失败或未命中不改变原 ffprobe 错误文本与原分类；命中才覆盖为 not_video_container。
+        if raw_url:
+            sniff_timeout = min(10.0, max(0.1, float(lim.total_timeout) - (time.monotonic() - started)))
+            magic = _sniff_remote_non_video_magic(
+                raw_url, timeout=sniff_timeout, auth_origin=str(getattr(client, "base", "") or ""),
+                token=str(token), limiter=getattr(client, "limiter", None),
+            )
+            if magic is not None:
+                error_kind = "not_video_container"
+        return make_unknown_entry(msg, transfer=transfer, error_kind=error_kind)
 
 
 # ---------------------------------------------------------------------------
@@ -854,8 +1021,16 @@ def apply_probe_entry(row: dict, entry: dict, dest_root: str = "") -> dict:
     ok = isinstance(entry, dict) and entry.get("status") == "ok"
     label = str(entry.get("resolution") or "") if ok else ""
     manual = bool(ok and not label)
+    entry_kind = entry.get("error_kind") if isinstance(entry, dict) else None
+    fail_reason = ""
+    if not ok:
+        if entry_kind in PROBE_ERROR_REASONS:
+            fail_reason = str(entry_kind)
+        else:
+            fail_reason = classify_probe_error(str((entry or {}).get("error") or ""))
     row["probe_status"] = entry.get("status") if isinstance(entry, dict) else "unknown"
     row["probe_error"] = None if ok else (entry or {}).get("error")
+    row["probe_error_kind"] = None if ok else fail_reason
     row["width"] = entry.get("width") if ok else None
     row["height"] = entry.get("height") if ok else None
     row["resolution"] = label
@@ -905,7 +1080,7 @@ def apply_probe_entry(row: dict, entry: dict, dest_root: str = "") -> dict:
     if row.get("action") != "hold":
         if not ok:
             row["action"] = "hold"
-            row["reason"] = "resolution_probe_unknown"
+            row["reason"] = fail_reason
         elif manual:
             row["action"] = "hold"
             row["reason"] = "resolution_manual_review"
@@ -924,7 +1099,8 @@ def probe_rows(rows: list[dict], client, cfg, *, cache: SpecCache | None = None,
     timeout = float(getattr(cfg, "probe_timeout_seconds", DEFAULT_TIMEOUT_SECONDS) or DEFAULT_TIMEOUT_SECONDS)
     summary: dict[str, Any] = {
         "candidates": 0, "probed": 0, "cache_hits": 0, "ok": 0, "unknown": 0,
-        "cache_unknown_hits": 0, "resolution_counts": {}, "resolution_manual": 0,
+        "cache_unknown_hits": 0, "unknown_reasons": {},
+        "resolution_counts": {}, "resolution_manual": 0,
         "subtitle_from_name": 0, "subtitle_embedded_added": 0, "subtitle_total": 0,
         "bytes_used": 0, "upstream_requests": 0, "duration_seconds": 0.0,
     }
@@ -978,6 +1154,9 @@ def probe_rows(rows: list[dict], client, cfg, *, cache: SpecCache | None = None,
             summary["upstream_requests"] += int(transfer.get("upstream_requests") or 0)
         else:
             summary["unknown"] += 1
+            unknown_reason = str(row.get("reason") or "resolution_probe_unknown")
+            unknown_reasons = summary["unknown_reasons"]
+            unknown_reasons[unknown_reason] = unknown_reasons.get(unknown_reason, 0) + 1
             if cache_hit:
                 summary["cache_unknown_hits"] += 1
         if row.get("subtitle"):

@@ -1,6 +1,6 @@
 """归档计划生成（纯逻辑，不联网）。
 
-2026-12-30 规则（1.10.0-beta.1 / plan_version=18）：
+2026-12-30 规则（1.11.0-beta.1 / plan_version=19）：
 - 固定广告小视频剔除：任何视频文件小于固定常量 AD_VIDEO_MAX_BYTES（50 MiB，不可配置、
   不可关闭）时直接 action=trash / reason=below_ad_threshold 走回收站剔除，判定优先级最高，
   覆盖假番号/失败前缀/本应 hold/无番号等全部视频，不进入归档/识别失败/同号择优/历史库查询/
@@ -10,7 +10,8 @@
   同时命中固定广告与可选阈值时只记 below_ad_threshold，不重复计入可选阈值统计；
 - 顶层分类：FC2 优先（FC2+LTX 仍归 FC2 且保留 -LTX）→ 国产（覆盖 LTX/破解/流出/无码/有码）→ LTX → 破解 → 其他/<番号族前缀>；
 - 识别失败统一处理：视频文件番号无法识别（number_unrecognized）、视频扩展名暂不支持解析
-  （number_unsupported_ext）或分辨率探测失败/无法自动分档（resolution_probe_unknown /
+  （number_unsupported_ext）或规格探测失败/无法自动分档（非视频容器、无视频流、数据无法解析、
+  探测超时、缺少下载链接、网络/读取失败、探测工具异常、resolution_probe_unknown 兜底或
   resolution_manual_review）均转 action=failed，并在文件名最前加固定失败原因前缀；配置 failed_root 时
   带前缀迁入，未配置时原地加前缀保留并在最终报告告警；下次整理遇到已带前缀的视频直接按前缀恢复原因、
   跳过番号解析与规格探测（配置了 failed_root 则继续迁入，未配置则原地复核）；
@@ -58,13 +59,24 @@ from .naming import (
 )
 from .privacy import redact_url_credentials
 
-# 规格探测阶段无法识别分辨率/无法自动分档的 hold 原因：执行时迁入 failed_root（识别失败）；
+# 规格探测阶段失败或无法自动分档的 hold 原因：执行时迁入 failed_root（识别失败）；
 # 若未配置 failed_root，则在原目录加失败原因前缀保留；下次整理凭前缀跳过，并在最终报告持续提示。
-FAILED_PROBE_REASONS = ("resolution_probe_unknown", "resolution_manual_review")
+FAILED_PROBE_REASONS = (
+    "not_video_container", "no_video_stream", "probe_invalid_data", "probe_timeout",
+    "probe_missing_raw_url", "probe_network_error", "probe_tool_error",
+    "resolution_probe_unknown", "resolution_manual_review",
+)
 # 识别失败原因统一中文标签（报告/告警使用；reason 原值继续写入 plan/exec_summary）
 FAILED_REASON_LABELS = {
     "number_unrecognized": "番号无法识别",
     "number_unsupported_ext": "视频格式暂不支持解析",
+    "not_video_container": "非视频容器（压缩包/图片等）",
+    "no_video_stream": "无视频流",
+    "probe_invalid_data": "探测数据无法解析",
+    "probe_timeout": "探测超时",
+    "probe_missing_raw_url": "缺少下载链接",
+    "probe_network_error": "网络或读取失败",
+    "probe_tool_error": "探测工具异常",
     "resolution_probe_unknown": "分辨率探测失败/未知",
     "resolution_manual_review": "分辨率无法自动分档",
 }
@@ -1261,6 +1273,7 @@ def build_plan(
             "probe_cache_hits": int(ps.get("cache_hits") or 0),
             "resolution_counts": dict(ps.get("resolution_counts") or {}),
             "resolution_manual_count": int(ps.get("resolution_manual") or 0),
+            "probe_unknown_reasons": dict(ps.get("unknown_reasons") or {}),
             "subtitle_total": int(ps.get("subtitle_total") or 0),
             "subtitle_embedded_added": int(ps.get("subtitle_embedded_added") or 0),
         })

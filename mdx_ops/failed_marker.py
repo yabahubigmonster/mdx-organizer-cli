@@ -13,6 +13,13 @@ from __future__ import annotations
 FAILED_NAME_PREFIXES: dict[str, str] = {
     "number_unrecognized": "[失败-番号无法识别] ",
     "number_unsupported_ext": "[失败-格式不支持] ",
+    "not_video_container": "[失败-非视频容器] ",
+    "no_video_stream": "[失败-无视频流] ",
+    "probe_invalid_data": "[失败-数据无法解析] ",
+    "probe_timeout": "[失败-探测超时] ",
+    "probe_missing_raw_url": "[失败-缺少下载链接] ",
+    "probe_network_error": "[失败-网络或读取失败] ",
+    "probe_tool_error": "[失败-探测工具异常] ",
     "resolution_probe_unknown": "[失败-分辨率未知] ",
     "resolution_manual_review": "[失败-分辨率无法分档] ",
 }

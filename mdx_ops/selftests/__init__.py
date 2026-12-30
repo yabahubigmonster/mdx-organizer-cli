@@ -70,6 +70,7 @@ def _run_selftest_in(home: Path) -> int:
         _run_token_security_test,
     )
     from .cases_probe import _run_ffprobe_resolution_test, _run_spec_probe_test
+    from .cases_probe_reasons import _run_probe_reasons_test
     from .cases_purge_find import _run_purge_find_test
     from .cases_rebuild_snapshot import _run_rebuild_snapshot_test
     from .cases_redirect_safety import _run_redirect_safety_test
@@ -135,6 +136,7 @@ def _run_selftest_in(home: Path) -> int:
         _run_history_executor_test,
         _run_spec_probe_test,
         _run_ffprobe_resolution_test,
+        _run_probe_reasons_test,
         _run_failed_moves_mock_test,
         _run_final_verify_size_lag_test,
         _run_final_verify_replacement_guard_test,

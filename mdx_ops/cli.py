@@ -82,7 +82,7 @@ from .privacy import (
     write_plan_report,
     write_repair_report,
 )
-from .probe import SpecCache, probe_rows
+from .probe import PROBE_ERROR_REASONS, SpecCache, probe_rows
 from .rebuild_scan import default_snapshot_path, load_scan_snapshot, write_scan_snapshot
 from .repair import _scan_terminal_folders, build_repair_plan, execute_repair
 from .scanner import fetch_folder_files, scan_sources, scan_target_parents
@@ -175,6 +175,31 @@ def _plan_skip_gib(plan_obj: dict) -> float:
 
 def _plan_replace_gib(plan_obj: dict) -> float:
     return sum(_fmt_int(it.get("size")) for it in (plan_obj.get("replacement_items") or [])) / GIB
+
+
+def _format_probe_unknown_breakdown(reasons: dict | None) -> str:
+    """把 probe_unknown_reasons 格式化为固定顺序的中文标签分项（供计划终端输出）。"""
+    counts = reasons or {}
+    parts: list[str] = []
+    for key in PROBE_ERROR_REASONS:
+        try:
+            count = int(counts.get(key) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            parts.append(f"{FAILED_REASON_LABELS.get(key, key)} {count}")
+    return "、".join(parts)
+
+
+def _format_probe_review_line(s: dict) -> str:
+    """格式化计划输出的「规格探测人工复核」行；无需展示时返回空串。"""
+    if not (s.get("resolution_manual_count") or s.get("probe_unknown_count")):
+        return ""
+    suffix = "列入识别失败迁入" if s.get("failed_root") else "列入识别失败原地加前缀保留"
+    breakdown = _format_probe_unknown_breakdown(s.get("probe_unknown_reasons"))
+    breakdown_text = f"（{breakdown}）" if breakdown else ""
+    return (f"规格探测人工复核：分辨率无法分档 {s.get('resolution_manual_count', 0)} 条；"
+            f"探测失败/未知 {s.get('probe_unknown_count', 0)} 条{breakdown_text}（均已{suffix}）")
 
 
 def _record_plan_metrics(s: dict, plan_obj: dict) -> None:
@@ -679,10 +704,9 @@ def cmd_plan(args):
         print("识别失败的候选（番号无法识别/视频格式暂不支持解析，以及分辨率探测失败/无法分档）先给视频与匹配字幕加失败原因前缀，再迁入「识别失败」目录（动作=failed），保留原文件名待人工确认。")
     else:
         print("识别失败的候选（番号无法识别/视频格式暂不支持解析，以及分辨率探测失败/无法分档）将在原目录加失败原因前缀保留（未配置 failed_root，动作=failed）；下次整理识别前缀后跳过重复解析/探测，最终报告仍会提醒。")
-    if s.get("resolution_manual_count") or s.get("probe_unknown_count"):
-        suffix = "列入识别失败迁入" if s.get("failed_root") else "列入识别失败原地加前缀保留"
-        print(f"规格探测人工复核：分辨率无法分档 {s.get('resolution_manual_count', 0)} 条；"
-              f"探测失败/未知 {s.get('probe_unknown_count', 0)} 条（均已{suffix}）")
+    probe_review_line = _format_probe_review_line(s)
+    if probe_review_line:
+        print(probe_review_line)
     hdb = plan.get("config", {}).get("history_db") or "未启用"
     print(f"内部历史库：{'已隐藏' if privacy else hdb}")
     print(f"同番号重复组：{s['duplicate_group_count']}；分集组：{s['split_group_count']}；"
