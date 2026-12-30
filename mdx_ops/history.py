@@ -20,9 +20,62 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from .config import ConfigError
 from .naming import content_key, number_key, numbers_match, version_tier_from_mosaic
 
 SCHEMA_VERSION = 3
+HISTORY_BACKENDS = ("openlist", "local")
+
+
+def _normalize_backend_name(backend: str | None) -> str:
+    value = str(backend or "openlist").strip().lower()
+    if value not in HISTORY_BACKENDS:
+        raise ConfigError(f"非法的历史库 backend 标记：{backend!r}")
+    return value
+
+
+def _has_named_table(conn, name: str) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _stored_backend(conn) -> str:
+    if not _has_named_table(conn, "mdx_meta"):
+        return "openlist"
+    try:
+        row = conn.execute("SELECT value FROM mdx_meta WHERE key='backend'").fetchone()
+    except sqlite3.DatabaseError as exc:
+        raise ConfigError("历史库 mdx_meta 表结构异常，无法确认 backend 归属") from exc
+    value = str(row[0]).strip() if row and row[0] is not None else "openlist"
+    return _normalize_backend_name(value)
+
+
+def verify_history_backend_path(db_path: str | Path, expected_backend: str) -> None:
+    """只读校验历史库归属：无 mdx_meta 的旧库视为 openlist，后端不符直接 ConfigError。"""
+    raw = str(db_path or "").strip()
+    expected = _normalize_backend_name(expected_backend)
+    if not raw or raw == ":memory:":
+        return
+    p = Path(raw).expanduser()
+    if not p.exists():
+        return
+    uri = p.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    try:
+        stored = _stored_backend(conn)
+    except sqlite3.DatabaseError:
+        return
+    finally:
+        conn.close()
+    if stored != expected:
+        raise ConfigError(
+            f"历史库后端不匹配：该历史库标记为 backend={stored}，当前配置 backend={expected}。"
+            "本地模式与网盘模式必须使用各自独立的 history_db，拒绝跨后端混用同一历史库"
+        )
 
 
 def now_iso() -> str:
@@ -179,11 +232,12 @@ def _next_available_path(stem: str, suffix: str) -> Path:
 class HistoryDB:
     """线程安全的本地 SQLite 历史库（执行器多 worker 并发写时由内部锁串行化）。"""
 
-    def __init__(self, path, *, readonly: bool = False):
+    def __init__(self, path, *, readonly: bool = False, backend: str | None = None):
         raw = str(path or "").strip()
         if not raw:
             raise ValueError("历史库路径不能为空")
         self.readonly = readonly
+        self.backend = _normalize_backend_name(backend)
         self.migration_backup: str | None = None
         self.migration_conflicts_file: str | None = None
         self.migration_conflicts: list[dict] = []
@@ -216,6 +270,7 @@ class HistoryDB:
                     finally:
                         self.conn = None
                     raise RuntimeError(f"历史库版本过新：{ver} > {SCHEMA_VERSION}")
+                self._check_and_tag_backend()
                 try:
                     self._prepare_writable()
                 except sqlite3.DatabaseError as exc:
@@ -247,6 +302,32 @@ class HistoryDB:
                     finally:
                         self.conn = None
                     raise RuntimeError(f"历史库版本过新：{ver} > {SCHEMA_VERSION}")
+                self._check_and_tag_backend()
+
+    def _check_and_tag_backend(self) -> None:
+        """在任何迁移/写表之前校验 backend；不符时关闭连接并抛 ConfigError（绝不改写对方库）。"""
+        conn = self._require_conn()
+        try:
+            has_meta = _has_named_table(conn, "mdx_meta")
+            has_org = _has_table(conn)
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            # 无 meta 的旧库（已有 organized_videos 或 user_version>0）视为 openlist；全新空库按当前后端初始化
+            stored = _stored_backend(conn) if (has_meta or has_org or ver > 0) else self.backend
+        except Exception:
+            conn.close()
+            self.conn = None
+            raise
+        if stored != self.backend:
+            conn.close()
+            self.conn = None
+            raise ConfigError(
+                f"历史库后端不匹配：该历史库标记为 backend={stored}，当前配置 backend={self.backend}。"
+                "本地模式与网盘模式必须使用各自独立的 history_db，拒绝跨后端混用同一历史库"
+            )
+        if not self.readonly:
+            conn.execute("CREATE TABLE IF NOT EXISTS mdx_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT OR REPLACE INTO mdx_meta (key, value) VALUES ('backend', ?)", (self.backend,))
+            conn.commit()
 
     def _prepare_writable(self):
         conn = self._require_conn()
@@ -375,13 +456,14 @@ class HistoryDB:
             self.migration_conflicts = conflicts
 
     @classmethod
-    def open_existing(cls, path):
+    def open_existing(cls, path, *, backend: str | None = None):
         """计划/只读阶段使用：文件不存在返回 None；schema < 3 旧库会先备份并自动迁移到 v3。"""
         raw = str(path or "").strip()
         if not raw:
             return None
+        expected = _normalize_backend_name(backend)
         if raw == ":memory:":
-            return cls(raw)
+            return cls(raw, backend=expected)
         p = Path(raw).expanduser()
         if not p.exists():
             return None
@@ -398,10 +480,10 @@ class HistoryDB:
         finally:
             probe.close()
         if needs:
-            obj = cls(str(p), readonly=False)
+            obj = cls(str(p), readonly=False, backend=expected)
             obj.readonly = True
             return obj
-        return cls(str(p), readonly=True)
+        return cls(str(p), readonly=True, backend=expected)
 
     def close(self):
         with self._lock:
@@ -652,12 +734,14 @@ def _sqlite_backup_snapshot(src: Path, dst: Path) -> None:
         raise
 
 
-def reset_history_db(db_path: str) -> dict:
+def reset_history_db(db_path: str, *, backend: str | None = None) -> dict:
     """把旧历史库备份为时间戳快照，并新建一个空库（保留旧库备份，不丢 WAL 数据）。"""
+    expected = _normalize_backend_name(backend)
     raw = str(db_path or "").strip()
     if not raw or raw == ":memory:":
         return {"skipped": True, "backup": "", "history_path": raw, "updated": 0}
     path = Path(raw).expanduser().resolve()
+    verify_history_backend_path(path, expected)
     backup = ""
     if path.exists():
         bp = _unique_db_backup(path, "destchange")
@@ -669,19 +753,21 @@ def reset_history_db(db_path: str) -> dict:
                 side.unlink()
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    h = HistoryDB(str(path))
+    h = HistoryDB(str(path), backend=expected)
     h.close()
     return {"skipped": False, "backup": backup, "history_path": str(path), "updated": 0}
 
 
 def prepare_history_dest_change(old_db_path: str, new_db_path: str, old_dest_root: str,
-                                new_dest_root: str, mode: str = "new") -> dict:
+                                new_dest_root: str, mode: str = "new", *,
+                                backend: str | None = None) -> dict:
     """修改 dest_root 时处理本地历史库。
 
     mode="new"     ：备份旧库后新建空库（默认，不修改旧库记录；旧库保留在备份文件里）。
     mode="migrate" ：备份旧库后把 target_path 的 dest_root 前缀批量替换为新 dest_root。
     不涉及云盘请求，不删除旧库备份。
     """
+    expected = _normalize_backend_name(backend)
     if mode not in ("new", "migrate"):
         raise ValueError(f"未知的历史库处理方式：{mode}")
     old_root = str(old_dest_root or "").rstrip("/")
@@ -695,10 +781,12 @@ def prepare_history_dest_change(old_db_path: str, new_db_path: str, old_dest_roo
     new_path = Path(new_raw).expanduser().resolve()
     old_path = Path(old_raw).expanduser().resolve() if old_raw and old_raw != ":memory:" else new_path
     same = old_path == new_path
+    verify_history_backend_path(old_path, expected)
+    verify_history_backend_path(new_path, expected)
 
     if mode == "new":
         if same:
-            res = reset_history_db(str(new_path))
+            res = reset_history_db(str(new_path), backend=expected)
             return {"skipped": False, "mode": "new", "backup": res["backup"],
                     "updated": 0, "history_path": str(new_path)}
         new_path.parent.mkdir(parents=True, exist_ok=True)
@@ -709,7 +797,7 @@ def prepare_history_dest_change(old_db_path: str, new_db_path: str, old_dest_roo
             bp = _unique_db_backup(old_path, "destchange")
             _sqlite_backup_snapshot(old_path, bp)
             backup = str(bp)
-        h = HistoryDB(str(new_path))
+        h = HistoryDB(str(new_path), backend=expected)
         h.close()
         return {"skipped": False, "mode": "new", "backup": backup,
                 "updated": 0, "history_path": str(new_path)}
@@ -718,7 +806,7 @@ def prepare_history_dest_change(old_db_path: str, new_db_path: str, old_dest_roo
     if not old_path.exists():
         new_path.parent.mkdir(parents=True, exist_ok=True)
         if not new_path.exists():
-            h = HistoryDB(str(new_path))
+            h = HistoryDB(str(new_path), backend=expected)
             h.close()
         return {"skipped": False, "mode": "migrate", "backup": "", "updated": 0,
                 "history_path": str(new_path)}
@@ -732,6 +820,8 @@ def prepare_history_dest_change(old_db_path: str, new_db_path: str, old_dest_roo
         new_path.parent.mkdir(parents=True, exist_ok=True)
         _sqlite_backup_snapshot(old_path, new_path)
         target = new_path
+    h = HistoryDB(str(target), backend=expected)
+    h.close()
     conn = sqlite3.connect(str(target), timeout=10.0)
     updated = 0
     try:

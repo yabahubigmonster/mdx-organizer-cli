@@ -18,7 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, task_summary
+from . import __version__, system_trash, task_summary
+from . import config as config_module
 from .config import (
     AD_VIDEO_MAX_BYTES,
     CATEGORY_DIRS,
@@ -41,6 +42,7 @@ from .config import (
 from .executor import PlanExecutor, validate_plan_compatibility
 from .ffprobe import FfprobeResolution, resolve_ffprobe
 from .history import HistoryDB, prepare_history_dest_change, reset_history_db
+from .local_client import LocalClient
 from .locking import RunDirLock
 from .naming import (
     VIDEO_EXTS,
@@ -113,20 +115,26 @@ PURGE_WARNING_LINES = (
 )
 
 
-def _print_purge_warning(*, to_stderr: bool = False) -> None:
+def _print_purge_warning(*, to_stderr: bool = False, local_mode: bool = False) -> None:
     """purge 醒目警告：扫描/执行前打印；--json 模式写 stderr 保持 stdout 纯 JSON。"""
     stream = sys.stderr if to_stderr else sys.stdout
+    lines = list(PURGE_WARNING_LINES)
+    if local_mode:
+        lines[1] = "本地直连模式：目标移入系统回收站（空目录直接移除；预检/容量/权限失败即拒绝并保留文件，绝不静默永久删）"
     print("!" * 61, file=stream)
-    for line in PURGE_WARNING_LINES:
+    for line in lines:
         print(line, file=stream)
     print("!" * 61, file=stream)
 
 
-def _print_prune_warning(*, to_stderr: bool = False) -> None:
+def _print_prune_warning(*, to_stderr: bool = False, local_mode: bool = False) -> None:
     """prune-small 醒目警告：扫描/执行前打印；--json 模式写 stderr 以保持 stdout 为纯 JSON。"""
     stream = sys.stderr if to_stderr else sys.stdout
+    lines = list(PRUNE_WARNING_LINES)
+    if local_mode:
+        lines[1] = "本地直连模式：视频及字幕移入系统回收站（预检/容量/权限失败即拒绝并保留文件，绝不静默永久删）"
     print("!" * 64, file=stream)
-    for line in PRUNE_WARNING_LINES:
+    for line in lines:
         print(line, file=stream)
     print("!" * 64, file=stream)
 
@@ -337,11 +345,18 @@ def _redact(text, secrets=None, args=None, cfg=None) -> str:
     return scrub_secrets(text, secrets=vals)
 
 
+def make_client(cfg: Config) -> Any:
+    """客户端工厂：backend=local 用原生本地直连，否则用 OpenListClient（绝不触网于本地模式）。"""
+    if getattr(cfg, "backend", "openlist") == "local":
+        return LocalClient(cfg)
+    return OpenListClient(cfg)
+
+
 def _open_history_read(cfg: Config):
     if not cfg.history_db:
         return None
     try:
-        return HistoryDB.open_existing(cfg.history_db)
+        return HistoryDB.open_existing(cfg.history_db, backend=cfg.backend)
     except Exception as exc:
         raise ConfigError(f"打开历史库失败 {cfg.history_db}: {exc}") from exc
 
@@ -350,7 +365,7 @@ def _open_history_write(cfg: Config):
     if not cfg.history_db:
         return None
     try:
-        return HistoryDB(cfg.history_db)
+        return HistoryDB(cfg.history_db, backend=cfg.backend)
     except Exception as exc:
         raise ConfigError(f"打开历史库失败 {cfg.history_db}: {exc}") from exc
 
@@ -469,7 +484,7 @@ def cmd_plan(args):
         resolved_ffprobe = _resolve_ffprobe(cfg)
         cfg.ffprobe_path = resolved_ffprobe.path
         ffprobe_info = resolved_ffprobe.privacy_detail() if privacy else resolved_ffprobe.detail()
-    client = OpenListClient(cfg)
+    client = make_client(cfg)
     task_summary.set_stage("扫描源目录")
     if privacy:
         print(f"[1/5] 只读扫描源目录（路径已隐藏；排除规则 {len(cfg.exclude_names)} 条；分类根 {list(CATEGORY_DIRS)}）...", flush=True)
@@ -741,6 +756,8 @@ def cmd_plan(args):
 
 def _tgto_sync_requested(args, cfg: Config) -> bool:
     """本次是否开启 TgtoDrive STRM 同步钩子：CLI 开关优先，未传时按配置/环境变量。"""
+    if getattr(cfg, "backend", "openlist") == "local":
+        return False
     flag = getattr(args, "tgto_sync_strm", None)
     if flag is None:
         return bool(getattr(cfg, "tgto_sync_enabled", False))
@@ -847,7 +864,7 @@ def cmd_apply(args):
     history = None
     executor = None
     try:
-        client = OpenListClient(cfg)
+        client = make_client(cfg)
         history = _open_history_write(cfg)
         executor = PlanExecutor(client, cfg, plan_path, workers=args.workers, history_db=history,
                                 privacy=privacy)
@@ -1202,7 +1219,7 @@ def _audit_dup_size(cfg: Config) -> dict:
         return {"enabled": False, "reason": "内部历史库未启用（history_db 为空或 off）"}
     db = None
     try:
-        db = HistoryDB.open_existing(cfg.history_db)
+        db = HistoryDB.open_existing(cfg.history_db, backend=cfg.backend)
         if db is None:
             return {"enabled": False, "reason": "内部历史库文件不存在"}
         rows = db.all_records()
@@ -1219,7 +1236,7 @@ def cmd_audit(args):
     task_summary.set_stage("加载配置")
     cfg = Config.load(args.config, profile=args.profile)
     privacy = _privacy_enabled(args, cfg=cfg)
-    client = OpenListClient(cfg)
+    client = make_client(cfg)
     task_summary.set_stage("只读巡检")
     a = scrub_obj(audit_ltx(client, cfg, deep=args.deep), secrets=_known_secrets(args, cfg))
     if args.dup_size:
@@ -1278,8 +1295,10 @@ def cmd_prune_small(args):
         raise ConfigError(
             f"--yes 执行清理已整理目录必须同时提供 --confirm-prune \"{CONFIRM_PRUNE_PHRASE}\"（原样输入确认短语）"
         )
-    _print_prune_warning(to_stderr=bool(args.json))
-    client = OpenListClient(cfg)
+    _print_prune_warning(
+        to_stderr=bool(args.json), local_mode=(cfg.backend == "local")
+    )
+    client = make_client(cfg)
     task_summary.set_stage("扫描已整理目录")
     res = scrub_obj(
         prune_small_ltx(client, cfg, below_bytes, apply=apply, history_db=cfg.history_db),
@@ -1325,8 +1344,9 @@ def cmd_prune_small(args):
                 err_list = (view.get("errors") if privacy else res.get("errors")) or []
                 for i, e in enumerate(err_list[:20], 1):
                     print(f"  - 错误 #{i}：{e}")
+            dest_label = "系统回收站" if cfg.backend == "local" else "123 云盘回收站"
             print("\n当前为预览模式，未做任何修改；确认后加 --yes --confirm-prune "
-                  f"\"{CONFIRM_PRUNE_PHRASE}\" 才会移入 123 云盘回收站。")
+                  f"\"{CONFIRM_PRUNE_PHRASE}\" 才会移入{dest_label}。")
         else:
             print(f"已回收视频：{res.get('removed_count', 0)} 条；已回收字幕：{res.get('removed_subtitle_count', 0)} 条；"
                   f"已回收空目录：{res.get('removed_folder_count', 0)} 个")
@@ -1417,7 +1437,7 @@ def cmd_find(args: Any) -> int:
     query = str(getattr(args, "number", "") or "").strip()
     if not query:
         raise ConfigError("find --number 必须提供非空番号")
-    client = OpenListClient(cfg)
+    client = make_client(cfg)
     task_summary.set_stage("只读定位已整理文件")
     res = scrub_obj(
         find_by_number(
@@ -1539,8 +1559,10 @@ def cmd_purge(args: Any) -> int:
             f"--yes 执行定向删除必须同时提供 --confirm-purge \"{CONFIRM_PURGE_PHRASE}\"（原样输入确认短语）"
         )
 
-    _print_purge_warning(to_stderr=bool(args.json))
-    client = OpenListClient(cfg)
+    _print_purge_warning(
+        to_stderr=bool(args.json), local_mode=(cfg.backend == "local")
+    )
+    client = make_client(cfg)
     task_summary.set_stage("执行定向删除" if apply else "扫描删除目标")
     res = scrub_obj(
         purge_dest(
@@ -1611,7 +1633,7 @@ def cmd_repair(args):
     if not args.yes:
         task_summary.set_stage("生成修复计划")
         privacy = _privacy_enabled(args, cfg=cfg)
-        client = OpenListClient(cfg)
+        client = make_client(cfg)
         history = _open_history_read(cfg)
         try:
             plan = build_repair_plan(client, cfg, history)
@@ -1700,7 +1722,7 @@ def cmd_repair(args):
     task_summary.set_stage("执行修复")
     report_path = run_dir / "report.md"
     try:
-        client = OpenListClient(cfg)
+        client = make_client(cfg)
         summary = execute_repair(client, cfg, plan, run_dir, privacy=privacy)
         try:
             report_path = write_repair_report(run_dir, plan, summary)
@@ -1859,10 +1881,215 @@ def _resolve_ffprobe_for_doctor(cfg: Config):
     return False, resolved.error_message(), resolved.privacy_detail()
 
 
+def _local_dir_read_probe(directory: Path) -> tuple[bool, str]:
+    """真实 os.scandir 遍历并关闭目录（不只看 os.access）。"""
+    try:
+        with os.scandir(directory) as it:
+            count = sum(1 for _ in it)
+        return True, f"目录存在且可读取（{count} 个直接条目）"
+    except PermissionError as exc:
+        return False, f"目录不可读/权限不足（{exc.strerror or 'PermissionError'}）"
+    except OSError as exc:
+        return False, f"目录遍历读取失败（{type(exc).__name__}: {exc.strerror or 'OSError'}）"
+
+
+def _local_dir_write_probe(directory: Path) -> tuple[bool, str]:
+    """独占创建临时文件→写入→fsync→读回校验→无论成败自动删除。"""
+    probe_path = directory / f".mdx_doctor_probe_{os.getpid()}_{os.urandom(8).hex()}.tmp"
+    payload = b"mdx-doctor-local-rw-v1\n"
+    fd: int | None = None
+    created = False
+    result: tuple[bool, str] = (True, f"写入/读回/自动删除成功（{len(payload)} B）")
+    try:
+        fd = os.open(str(probe_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        fh = os.fdopen(fd, "wb")
+        fd = None
+        with fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with open(probe_path, "rb") as rf:
+            read_back = rf.read()
+        if read_back != payload:
+            result = (False, "探测文件读回内容不一致")
+    except PermissionError as exc:
+        result = (False, f"目录不可写/权限不足（{exc.strerror or 'PermissionError'}）")
+    except OSError as exc:
+        result = (False, f"目录写入/读回探测失败（{type(exc).__name__}: {exc.strerror or 'OSError'}）")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                probe_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                result = (False, f"探测临时文件删除失败，请手动检查隐藏临时文件（{type(exc).__name__}）")
+    return result
+
+
+def _finish_doctor(res: dict, checks_out: list[dict], privacy: bool, as_json: bool) -> int:
+    task_summary.add("检查项总数", len(checks_out))
+    task_summary.add("通过", sum(1 for c in checks_out if c.get("ok")))
+    task_summary.add("未通过（非关键）",
+                     sum(1 for c in checks_out if not c.get("ok") and not c.get("critical")))
+    task_summary.add("失败（关键）",
+                     sum(1 for c in checks_out if not c.get("ok") and c.get("critical")))
+    failed_names = [str(c.get("name")) for c in checks_out if not c.get("ok")]
+    if failed_names:
+        task_summary.note("未通过项：" + "、".join(failed_names))
+    if not res["ok"]:
+        task_summary.set_error(f"体检未通过：关键检查失败 "
+                               f"{sum(1 for c in checks_out if not c.get('ok') and c.get('critical'))} 项")
+    if as_json:
+        _print(res)
+    else:
+        print(f"MDx整理工具 {__version__} 环境自检：{'通过' if res['ok'] else '未通过'}{'（隐私模式）' if privacy else ''}")
+        for c in checks_out:
+            mark = "OK" if c["ok"] else ("FAIL" if c["critical"] else "WARN")
+            print(f"  [{mark}] {c['name']}: {c['detail']}")
+    return 0 if res["ok"] else 1
+
+
+def _cmd_doctor_local(args, cfg: Config) -> int:
+    """本地模式 doctor：不创建 OpenListClient、不触网；实测各根读写权限并非破坏检查系统回收站。"""
+    task_summary.set_stage("检查本地目录与读写权限")
+    privacy = _privacy_enabled(args, cfg=cfg)
+    secrets = _known_secrets(args, cfg)
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str, critical: bool = True, privacy_detail: str | None = None):
+        checks.append({
+            "name": name, "ok": bool(ok), "critical": bool(critical), "detail": detail,
+            "privacy_detail": privacy_detail if privacy_detail is not None else ("详情已隐藏" if privacy else None),
+        })
+
+    add("config", True, f"配置有效：{cfg.profile or 'default'}；backend=local（原生本地直连）",
+        privacy_detail=f"配置有效：{cfg.profile or 'default'}；backend=local")
+    add("backend", True, 'backend="local"：不创建 OpenList 客户端、不使用 OpenList 令牌、不发起网络请求',
+        privacy_detail='backend="local"：本地直连隔离生效')
+
+    ff_ok, ff_detail, ff_priv = _resolve_ffprobe_for_doctor(cfg)
+    add("ffprobe", ff_ok, ff_detail, critical=cfg.probe_specs, privacy_detail=ff_priv)
+
+    for label, raw in (("history_db", cfg.history_db), ("spec_cache", cfg.spec_cache)):
+        if not raw:
+            add(label, True, "已停用", critical=False, privacy_detail="已停用")
+            continue
+        target = Path(raw)
+        probe = target.parent
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        writable = probe.exists() and os.access(probe, os.W_OK)
+        add(label, writable, f"{target}（父目录{'可写' if writable else '不可写或不存在'}）",
+            critical=True,
+            privacy_detail=f"{'可写' if writable else '不可写或不存在'}（路径已隐藏）")
+
+    runs = cfg.default_runs_dir
+    probe = runs
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    runs_writable = probe.exists() and os.access(probe, os.W_OK)
+    add("runs_dir", runs_writable, str(runs), critical=False,
+        privacy_detail="可写（路径已隐藏）" if runs_writable else "不可写或不存在（路径已隐藏）")
+
+    if cfg.report_retention <= 0:
+        add("report_retention", True, "全部保留（测试期默认 0；可设为 3 只保留最近 3 次）", critical=False,
+            privacy_detail="全部保留")
+    else:
+        add("report_retention", True, f"仅保留最近 {cfg.report_retention} 次运行目录（旧目录移入 runs/_recycle）",
+            critical=False, privacy_detail=f"仅保留最近 {cfg.report_retention} 次")
+
+    add("ad_video_threshold", True,
+        f"固定广告小视频剔除：50 MiB（{AD_VIDEO_MAX_BYTES} B，固定启用、不可配置、不可关闭）",
+        critical=False,
+        privacy_detail=f"固定广告小视频剔除：50 MiB（{AD_VIDEO_MAX_BYTES} B，固定启用）")
+    tb = int(cfg.threshold_bytes or 0)
+    opt_detail = (f"可选低阈值剔除：已启用，{tb} B（{tb / 1024 ** 3:.3f} GiB）" if tb > 0
+                  else "可选低阈值剔除：已关闭（threshold_bytes=0）")
+    add("threshold_bytes", True, opt_detail, critical=False, privacy_detail=opt_detail)
+
+    # 系统回收站可用性：只做非破坏性检查（不删文件、不写探测文件、不弹 UI）
+    local_root_list = [r for r in (cfg.source_root, cfg.dest_root, cfg.failed_root) if r]
+    if sys.platform == "win32":
+        ts_ok, ts_detail = system_trash.check_windows_trash_for_paths(local_root_list)
+        add("system_trash", ts_ok, ts_detail, critical=True,
+            privacy_detail=("系统回收站已启用且三个根位于本地固定磁盘（路径已隐藏；未做删除探测）" if ts_ok
+                            else "系统回收站不可用/被禁用或根不在本地固定磁盘（路径已隐藏；本地删除会失败并保留文件）"))
+    else:
+        ts_ok, ts_detail = system_trash.check_linux_home_trash()
+        add("system_trash", ts_ok, ts_detail, critical=False,
+            privacy_detail=("桌面/会话 Home trash 可用（路径已隐藏；遵循 freedesktop 规范）" if ts_ok
+                            else "桌面/会话 Home trash 不可写/权限不足（路径已隐藏；本地删除可能被拒绝并保留文件）"))
+
+    for label, path_str, optional in (
+        ("source_root", cfg.source_root, False),
+        ("dest_root", cfg.dest_root, False),
+        ("failed_root", cfg.failed_root, True),
+    ):
+        if not path_str and optional:
+            add(label, True, "未配置：识别失败文件原地加失败前缀保留", critical=False,
+                privacy_detail="未配置（识别失败文件原地加前缀保留）")
+            continue
+        root_path = Path(path_str)
+        exists_dir = root_path.is_dir()
+        add(label, exists_dir,
+            f"目录存在：{path_str}" if exists_dir else f"本地目录不存在或不是目录（请先创建）：{path_str}",
+            critical=True,
+            privacy_detail="目录存在（路径已隐藏）" if exists_dir else "本地目录不存在或不是目录（路径已隐藏）")
+        if not exists_dir:
+            add(f"{label}_read", False, "目录不存在，无法实测读权限", critical=True,
+                privacy_detail="目录不存在，无法实测读权限（路径已隐藏）")
+            add(f"{label}_write", False, "目录不存在，无法实测写权限", critical=True,
+                privacy_detail="目录不存在，无法实测写权限（路径已隐藏）")
+            continue
+        r_ok, r_msg = _local_dir_read_probe(root_path)
+        add(f"{label}_read", r_ok, f"{path_str}：{r_msg}", critical=True,
+            privacy_detail=r_msg if r_ok else f"{r_msg}（路径已隐藏）")
+        w_ok, w_msg = _local_dir_write_probe(root_path)
+        add(f"{label}_write", w_ok, f"{path_str}：{w_msg}", critical=True,
+            privacy_detail=w_msg if w_ok else f"{w_msg}（路径已隐藏）")
+
+    checks_out = [{k: v for k, v in c.items() if k != "privacy_detail"} for c in checks]
+    if privacy:
+        checks_out = [
+            {"name": c["name"], "ok": c["ok"], "critical": c["critical"], "detail": c["privacy_detail"]}
+            for c in checks
+        ]
+    checks_out = scrub_obj(checks_out, secrets=secrets)
+    res = {
+        "tool": "MDx整理工具",
+        "version": __version__,
+        "backend": "local",
+        "ok": all(c["ok"] for c in checks if c["critical"]),
+        "base_url": "已隐藏" if privacy else "",
+        "source_root": "已隐藏" if privacy else cfg.source_root,
+        "dest_root": "已隐藏" if privacy else cfg.dest_root,
+        "failed_root": "已隐藏" if privacy else cfg.failed_root,
+        "ad_threshold_bytes": AD_VIDEO_MAX_BYTES,
+        "ad_threshold_mib": AD_VIDEO_MAX_BYTES // (1024 * 1024),
+        "ad_threshold_fixed_enabled": True,
+        "threshold_bytes": tb,
+        "threshold_enabled": tb > 0,
+        "threshold_GiB": round(tb / 1024 ** 3, 3),
+        "privacy": privacy,
+        "checks": checks_out,
+    }
+    task_summary.note("本地模式 doctor 已执行可逆临时文件读写探测（探测文件已自动删除）与系统回收站非破坏检查")
+    return _finish_doctor(res, checks_out, privacy, bool(getattr(args, "json", False)))
+
+
 def cmd_doctor(args):
-    """浅层环境自检：只检查配置、ffprobe、本地状态目录与三个根目录是否存在，不递归扫盘、不创建目录。"""
+    """环境自检：云盘模式只读检查 OpenList；本地模式实测各根读写并非破坏检查系统回收站。"""
     task_summary.set_stage("加载配置")
     cfg = Config.load(args.config, args.profile)
+    if cfg.backend == "local":
+        return _cmd_doctor_local(args, cfg)
     task_summary.set_stage("检查环境")
     privacy = _privacy_enabled(args, cfg=cfg)
     secrets = _known_secrets(args, cfg)
@@ -1921,7 +2148,7 @@ def cmd_doctor(args):
         opt_detail = "可选低阈值剔除：已关闭（threshold_bytes=0）"
     add("threshold_bytes", True, opt_detail, critical=False, privacy_detail=opt_detail)
 
-    client = OpenListClient(cfg)
+    client = make_client(cfg)
     source_items = None
     try:
         source_items = client.list_all(cfg.source_root, refresh=True)
@@ -1975,6 +2202,7 @@ def cmd_doctor(args):
     res = {
         "tool": "MDx整理工具",
         "version": __version__,
+        "backend": "openlist",
         "ok": all(c["ok"] for c in checks if c["critical"]),
         "base_url": "已隐藏" if privacy else base_display,
         "source_root": "已隐藏" if privacy else cfg.source_root,
@@ -1989,26 +2217,7 @@ def cmd_doctor(args):
         "privacy": privacy,
         "checks": checks_out,
     }
-    task_summary.add("检查项总数", len(checks_out))
-    task_summary.add("通过", sum(1 for c in checks_out if c.get("ok")))
-    task_summary.add("未通过（非关键）",
-                     sum(1 for c in checks_out if not c.get("ok") and not c.get("critical")))
-    task_summary.add("失败（关键）",
-                     sum(1 for c in checks_out if not c.get("ok") and c.get("critical")))
-    failed_names = [str(c.get("name")) for c in checks_out if not c.get("ok")]
-    if failed_names:
-        task_summary.note("未通过项：" + "、".join(failed_names))
-    if not res["ok"]:
-        task_summary.set_error(f"体检未通过：关键检查失败 "
-                               f"{sum(1 for c in checks_out if not c.get('ok') and c.get('critical'))} 项")
-    if getattr(args, "json", False):
-        _print(res)
-    else:
-        print(f"MDx整理工具 {__version__} 环境自检：{'通过' if res['ok'] else '未通过'}{'（隐私模式）' if privacy else ''}")
-        for c in checks_out:
-            mark = "OK" if c["ok"] else ("FAIL" if c["critical"] else "WARN")
-            print(f"  [{mark}] {c['name']}: {c['detail']}")
-    return 0 if res["ok"] else 1
+    return _finish_doctor(res, checks_out, privacy, bool(getattr(args, "json", False)))
 
 
 CONFIRM_CHANGE_PHRASE = "确认修改目录"
@@ -2017,7 +2226,7 @@ CONFIRM_CHANGE_PHRASE = "确认修改目录"
 def _validate_config_doc(data: dict, profile: str | None = None) -> Config:
     """用临时文件按纯文档校验配置（忽略当前环境变量覆盖），不触碰真实配置文件。
 
-    临时文件先按保存规则加密令牌，避免明文 token 落盘。
+    临时文件先按保存规则加密令牌（本地模式不含 token），避免明文令牌落盘。
     """
     fd, tmp_name = tempfile.mkstemp(prefix="mdx_cfg_", suffix=".json")
     os.close(fd)
@@ -2082,6 +2291,7 @@ def _handle_history_dest_change(old_cfg: Config, new_cfg: Config, args) -> dict 
     try:
         info = prepare_history_dest_change(
             old_cfg.history_db, new_cfg.history_db, old_cfg.dest_root, new_cfg.dest_root, mode,
+            backend=new_cfg.backend,
         )
     except Exception as exc:
         raise ConfigError(f"处理历史库失败，配置未修改：{exc}") from exc
@@ -2163,28 +2373,57 @@ def cmd_config_init(args):
             raise ConfigError(f"缺少必要参数：{prompt}")
         return ""
 
-    if sys.stdin.isatty():
-        print("首次配置提示：请先在云盘中手动创建待整理目录与已整理目录（本工具不会自动创建根目录，也不会应用未指定目录）。")
+    is_interactive = sys.stdin.isatty()
+    backend = str(getattr(args, "backend", None) or (existing.backend if existing is not None else "openlist")).strip().lower()
+    if backend not in ("openlist", "local"):
+        raise ConfigError(f'非法的 backend：{backend!r}（只能是 "openlist" 或 "local"）')
+    is_local = backend == "local"
+
+    if is_interactive:
+        if is_local:
+            print("本地直连模式提示：请使用本机原生绝对路径（Windows 如 D:\\Media\\待整理，POSIX 如 /mnt/media/待整理）；"
+                  "请先在本机创建三个根目录（工具不会自动创建根目录，也不支持 UNC/网络路径）。")
+        else:
+            print("首次配置提示：请先在云盘中手动创建待整理目录与已整理目录（本工具不会自动创建根目录，也不会应用未指定目录）。")
         print("识别失败目录为可选项：留空则识别失败文件在原目录加失败原因前缀保留，下次整理凭前缀跳过重复解析/探测并在最终报告持续提示；指定后须先手动创建该目录。")
-    base_url = ask(args.base_url, "OpenList 地址（如 http://127.0.0.1:5244）", "http://127.0.0.1:5244")
-    token = ask(args.token or os.environ.get("OPENLIST_TOKEN"), "OpenList 令牌", secret=True, required=True)
-    source_root = ask(args.source_root, "待整理目录 source_root（云盘绝对路径，必须先创建）", required=True)
-    dest_root = ask(args.dest_root, "已整理目录 dest_root（云盘绝对路径，必须先创建）", required=True)
-    failed_root = ask(
-        args.failed_root,
-        "识别失败目录 failed_root（可选；留空=失败文件在原目录加前缀保留、下次整理凭前缀跳过并在报告提示）",
-        default="",
-    )
-    default_hist = existing.history_db if existing and existing.history_db else (
-        "off" if existing is not None else "~/.config/mdx-tool/mdx_history.sqlite3"
-    )
-    default_spec = existing.spec_cache if existing and existing.spec_cache else (
-        "off" if existing is not None else "~/.config/mdx-tool/spec_cache.json"
-    )
+
+    if is_local:
+        # 本地直连不询问、不读取、不保存任何 OpenList 地址或令牌
+        base_url = ""
+        token = ""
+        src_prompt = "待整理目录 source_root（本机原生绝对路径，如 D:\\Media\\待整理 或 /mnt/media/待整理，须非根目录且互不嵌套）"
+        dst_prompt = "已整理目录 dest_root（本机原生绝对路径，如 D:\\Media\\已整理 或 /mnt/media/已整理）"
+        fail_prompt = "识别失败目录 failed_root（可选本机绝对路径；留空=原地加失败前缀保留）"
+    else:
+        base_url = ask(args.base_url, "OpenList 地址（如 http://127.0.0.1:5244）", "http://127.0.0.1:5244")
+        token = ask(args.token or os.environ.get("OPENLIST_TOKEN"), "OpenList 令牌", secret=True, required=True)
+        src_prompt = "待整理目录 source_root（云盘绝对路径，必须先创建）"
+        dst_prompt = "已整理目录 dest_root（云盘绝对路径，必须先创建）"
+        fail_prompt = "识别失败目录 failed_root（可选；留空=失败文件在原目录加前缀保留、下次整理凭前缀跳过并在报告提示）"
+
+    source_root = ask(args.source_root, src_prompt, required=True)
+    dest_root = ask(args.dest_root, dst_prompt, required=True)
+    failed_root = ask(args.failed_root, fail_prompt, default="")
+    if is_local:
+        default_hist = (existing.history_db if existing and existing.backend == "local" and existing.history_db
+                        else config_module.DEFAULT_LOCAL_HISTORY_DB)
+        default_spec = (existing.spec_cache if existing and existing.backend == "local" and existing.spec_cache
+                        else config_module.DEFAULT_LOCAL_SPEC_CACHE)
+        default_runs = (existing.runs_dir if existing and existing.backend == "local" and existing.runs_dir
+                        else config_module.DEFAULT_LOCAL_RUNS_DIR)
+    else:
+        default_hist = existing.history_db if existing and existing.history_db else (
+            "off" if existing is not None else "~/.config/mdx-tool/mdx_history.sqlite3"
+        )
+        default_spec = existing.spec_cache if existing and existing.spec_cache else (
+            "off" if existing is not None else "~/.config/mdx-tool/spec_cache.json"
+        )
+        default_runs = ""
     default_ff = existing.ffprobe_path if existing and existing.ffprobe_path else "auto"
     history_db = ask(args.history_db, "历史库路径", default_hist)
     spec_cache = ask(args.spec_cache, "规格缓存路径", default_spec)
     ffprobe_path = ask(args.ffprobe_path, "ffprobe 路径（auto 表示系统 PATH 优先、内置兜底）", default_ff)
+    runs_dir = str(getattr(args, "runs_dir", None) or default_runs).strip() if is_local else ""
     report_retention = getattr(args, "report_retention", None)
     if report_retention is None:
         report_retention = existing.report_retention if existing is not None else 0
@@ -2234,6 +2473,16 @@ def cmd_config_init(args):
         "tgto_base_url": str(tgto_base_url).strip(),
         "tgto_group_id": str(tgto_group_id).strip(),
     }
+    if is_local:
+        # 明确不落 OpenList 地址/令牌字段；使用独立本地历史库/缓存/runs-local 默认值
+        data.pop("base_url", None)
+        data.pop("token", None)
+        data["backend"] = "local"
+        data["runs_dir"] = runs_dir
+        data["request_interval"] = 0.0
+        data["dir_settle_seconds"] = 0.0
+    else:
+        data["backend"] = "openlist"
     if tgto_token_new is not None:
         if tgto_token_new:
             data["tgto_token"] = tgto_token_new
@@ -2256,7 +2505,11 @@ def cmd_config_init(args):
     if backup:
         print(f"原配置已备份：{backup}")
     _print_history_change_info(hist_info)
-    print("下一步：运行 `python mdx_tool.py doctor` 检查 OpenList 与三个目录是否存在；日常整理直接运行 `python mdx_tool.py organize`。")
+    if is_local:
+        print("下一步：运行 `python mdx_tool.py doctor` 实测本地三个根目录读写权限并检查系统回收站可用性（探测文件自动删除）；"
+              "日常整理直接运行 `python mdx_tool.py organize`（本地直连附属模式，不访问 OpenList）。")
+    else:
+        print("下一步：运行 `python mdx_tool.py doctor` 检查 OpenList 与三个目录是否存在；日常整理直接运行 `python mdx_tool.py organize`。")
     return 0
 
 
@@ -2341,6 +2594,8 @@ def cmd_config_threshold(args):
 def cmd_tgto_groups(args):
     """只读查询 TgtoDrive 手动同步组（provider=123），供使用者选择要立即同步的组。"""
     cfg = Config.load(args.config, profile=args.profile)
+    if cfg.backend == "local":
+        raise ConfigError("tgto-groups 属于 OpenList/TgtoDrive 网盘同步功能，本地 backend=local 模式不调用")
     res = list_manual_groups(cfg, secrets=_known_secrets(args, cfg))
     if not res.get("ok"):
         task_summary.set_error("查询 TgtoDrive 同步组失败")
@@ -2473,14 +2728,15 @@ def _prune_old_runs(cfg: Config, current_run_dir: Path) -> dict:
     return {"enabled": True, "moved": moved, "kept": len(keep)}
 
 
-def _preflight_roots(client: OpenListClient, cfg: Config):
+def _preflight_roots(client, cfg: Config):
+    root_kind = "本机目录" if cfg.backend == "local" else "云盘目录"
     for label, root in (("待整理目录 source_root", cfg.source_root),
                         ("已整理目录 dest_root", cfg.dest_root)):
         if client.list_all(root, refresh=True) is None:
-            raise FatalAbort(f"{label} 不存在：{root}；请先在云盘创建，工具不会自动创建根目录")
+            raise FatalAbort(f"{label} 不存在：{root}；请先在{root_kind}创建，工具不会自动创建根目录")
     if cfg.failed_root and client.list_all(cfg.failed_root, refresh=True) is None:
         raise FatalAbort(
-            f"识别失败目录 failed_root 不存在：{cfg.failed_root}；请先在云盘创建该目录，"
+            f"识别失败目录 failed_root 不存在：{cfg.failed_root}；请先在{root_kind}创建该目录，"
             "或在配置中留空 failed_root 让识别失败文件原地加失败前缀保留"
         )
 
@@ -2526,7 +2782,7 @@ def cmd_organize(args):
     probe_enabled = bool(cfg.probe_specs and not getattr(args, "no_probe", False))
     if probe_enabled:
         _resolve_ffprobe(cfg)
-    client = OpenListClient(cfg)
+    client = make_client(cfg)
     _preflight_roots(client, cfg)
     run_dir = _new_run_dir(cfg)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2686,7 +2942,7 @@ def cmd_history_rebuild(args):
             return 0
     else:
         task_summary.set_stage("扫描已整理目录")
-        client = OpenListClient(cfg)
+        client = make_client(cfg)
         if client.list_all(cfg.dest_root, refresh=True) is None:
             raise FatalAbort(f"已整理目录不存在：{cfg.dest_root}")
         scan = _scan_terminal_folders(client, cfg)
@@ -2749,14 +3005,17 @@ def cmd_history_rebuild(args):
             print("历史库只读扫描预览（未写入；不跑 ffprobe，只按已整理目录/文件名与大小重建近似记录）：")
             print(json.dumps({**summary, "folders_scanned": folders_scanned}, ensure_ascii=False, indent=2))
             print(_dup_size_hint_line(dup_groups))
-            print("确认后加 --yes 执行：会先备份旧历史库并新建空库。注意：会逐目录请求 OpenList，受 0.7s 限速。")
+            if cfg.backend == "local":
+                print("确认后加 --yes 执行：会先备份旧历史库并新建空库（本地扫描，无 OpenList 请求或 0.7s 限速）。")
+            else:
+                print("确认后加 --yes 执行：会先备份旧历史库并新建空库。注意：会逐目录请求 OpenList，受 0.7s 限速。")
             shown_snapshot = display_path(snapshot_path) if privacy else str(snapshot_path)
             print(f"扫描快照已保存：{shown_snapshot}（仅本机，含真实路径/文件名，请勿上传云盘）。")
             print(f"推荐确认命令：history-rebuild --yes --from-rows {shown_snapshot}（直接写库，不重扫）")
             return 0
     task_summary.set_stage("写入历史库")
-    reset_info = reset_history_db(cfg.history_db)
-    history = HistoryDB(cfg.history_db)
+    reset_info = reset_history_db(cfg.history_db, backend=cfg.backend)
+    history = HistoryDB(cfg.history_db, backend=cfg.backend)
     stats = {"inserted": 0, "updated": 0, "kept_existing": 0}
     try:
         for row in rows:
@@ -2775,7 +3034,10 @@ def cmd_history_rebuild(args):
         "duplicate_size_groups": dup_groups,
         "duplicate_size_group_count": len(dup_groups),
     }
-    print(f"写入结果：{json.dumps(result_payload, ensure_ascii=False)}；OpenList 调用 {api_calls} 次。")
+    if cfg.backend == "local":
+        print(f"写入结果：{json.dumps(result_payload, ensure_ascii=False)}；本地直连后端（OpenList 调用 0 次）。")
+    else:
+        print(f"写入结果：{json.dumps(result_payload, ensure_ascii=False)}；OpenList 调用 {api_calls} 次。")
     print(_dup_size_hint_line(dup_groups))
     if reset_info.get("backup"):
         bp = display_path(reset_info["backup"]) if privacy else reset_info["backup"]
@@ -2957,7 +3219,7 @@ def build_parser():
     _add_config(p)
     p.add_argument("--below-gib", type=float, default=None,
                    help="阈值 GiB，严格小于；必须由使用者显式指定，工具不设默认；本命令为单次清理不写入配置")
-    p.add_argument("--yes", action="store_true", help="确认移入 123 云盘回收站并同步删除历史库记录")
+    p.add_argument("--yes", action="store_true", help="确认移入回收站（openlist 模式为云盘回收站，local 模式为系统回收站）并同步删除历史库记录")
     p.add_argument("--confirm-prune", default=None,
                    help=f"执行清理必须原样输入确认短语：{CONFIRM_PRUNE_PHRASE}")
     p.add_argument("--out", default=None, help="保存结果 JSON")
@@ -3059,16 +3321,19 @@ def build_parser():
     _add_privacy(fr_rm)
     fr_rm.set_defaults(func=cmd_folder_rule)
 
-    p = sub.add_parser("config-init", help="首次配置向导（交互式；也可用参数非交互执行；不自动创建云盘根目录）")
+    p = sub.add_parser("config-init", help="首次配置向导（默认 openlist 网盘主力模式；--backend local 为默认关闭的附属本地模式）")
+    p.add_argument("--backend", choices=["openlist", "local"], default=None,
+                   help="后端类型：openlist（默认主力网盘模式；覆盖本地配置时未传则沿用原 backend）或 local（附属本地直连，默认关闭）")
     p.add_argument("--output", default=None, help="输出配置文件路径（默认 ~/.config/mdx-tool/config.json；也可用 MDX_TOOL_CONFIG 指定）")
     p.add_argument("--base-url", default=None)
     p.add_argument("--token", default=None,
-                   help="OpenList 令牌（可能出现在命令历史/进程表；自动化推荐用 OPENLIST_TOKEN 环境变量或交互输入）")
+                   help="OpenList 令牌（仅 backend=openlist 使用；本地模式忽略且不写入配置）")
     p.add_argument("--source-root", default=None, help="待整理目录（必须由用户指定；工具不会应用默认目录）")
     p.add_argument("--dest-root", default=None, help="已整理目录（必须由用户指定；工具不会应用默认目录）")
     p.add_argument("--failed-root", default=None, help="识别失败目录（可选；留空=失败文件原地加前缀保留、下次整理凭前缀跳过并在报告提示）")
     p.add_argument("--history-db", default=None)
     p.add_argument("--spec-cache", default=None)
+    p.add_argument("--runs-dir", default=None, help="本地模式运行记录目录（默认工具安装目录下 runs-local）")
     p.add_argument("--ffprobe-path", default=None)
     p.add_argument("--report-retention", type=int, default=None, help="运行目录保留数量（0=全部保留；测试期默认 0，之后可设 3）")
     p.add_argument("--tgto-sync-enabled", choices=["on", "off"], default=None,
@@ -3120,7 +3385,7 @@ def build_parser():
     p.add_argument("--off", action="store_true", help="关闭可选低阈值剔除（threshold_bytes=0）")
     p.set_defaults(func=cmd_config_threshold)
 
-    p = sub.add_parser("doctor", help="浅层只读检查配置、OpenList 连接、ffprobe 与三个根目录是否存在（不递归扫盘）")
+    p = sub.add_parser("doctor", help="环境自检：云盘模式只读检查 OpenList；本地模式实测三个根读写权限并非破坏检查系统回收站（探测文件自动删除）")
     _add_config(p)
     _add_privacy(p)
     p.add_argument("--json", action="store_true")

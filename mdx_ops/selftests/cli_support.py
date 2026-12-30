@@ -26,13 +26,14 @@ class IsolatedHome:
 
     def __enter__(self):
         for key in list(os.environ):
-            if key.startswith(self.PREFIXES) or key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            if key.startswith(self.PREFIXES) or key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_DATA_HOME"):
                 self.saved[key] = os.environ.get(key)
         for key in list(os.environ):
             if key.startswith(self.PREFIXES):
                 os.environ.pop(key, None)
         os.environ["HOME"] = str(self.home)
         os.environ["USERPROFILE"] = str(self.home)
+        os.environ["XDG_DATA_HOME"] = str(self.home / ".local" / "share")
         drive, tail = os.path.splitdrive(str(self.home))
         if os.name == "nt" and drive:
             os.environ["HOMEDRIVE"] = drive
@@ -50,7 +51,7 @@ class IsolatedHome:
         for name, value in self.saved_defaults.items():
             setattr(config_module, name, value)
         for key in list(os.environ):
-            if key.startswith(self.PREFIXES) or key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            if key.startswith(self.PREFIXES) or key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_DATA_HOME"):
                 os.environ.pop(key, None)
         for key, val in self.saved.items():
             if val is not None:

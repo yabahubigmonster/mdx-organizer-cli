@@ -35,16 +35,19 @@ DEFAULT_DIR_SETTLE_SECONDS = 12.0
 DEFAULT_REPORT_RETENTION = 0  # 0 表示全部保留；可按需改为 N（仅保留最近 N 次运行目录）
 DEFAULT_HISTORY_DB = str(Path.home() / ".config" / "mdx-tool" / "mdx_history.sqlite3")
 DEFAULT_SPEC_CACHE = str(Path.home() / ".config" / "mdx-tool" / "spec_cache.json")
+DEFAULT_LOCAL_HISTORY_DB = str(Path.home() / ".config" / "mdx-tool" / "mdx_history_local.sqlite3")
+DEFAULT_LOCAL_SPEC_CACHE = str(Path.home() / ".config" / "mdx-tool" / "spec_cache_local.json")
+DEFAULT_LOCAL_RUNS_DIR = str(Path(__file__).resolve().parent.parent / "runs-local")
 DEFAULT_PROBE_TIMEOUT_SECONDS = 60.0
 FFPROBE_AUTO = "auto"
 BUNDLED_FFPROBE_DIR = Path(__file__).resolve().parent.parent / "tools" / "ffprobe"
 FOLDER_VERSION_LABELS = ("LTX", "破解", "流出", "无码", "有码")
 NAMING_MODEL = "mdx-standard-v1"
-PLAN_VERSION = 17
+PLAN_VERSION = 18
 REPAIR_VERSION = 1
 # 计划执行绑定字段：apply/repair 必须使用与生成计划时一致的这些配置。
 EXECUTION_CONFIG_KEYS = (
-    "naming_model", "source_root", "dest_root", "failed_root",
+    "naming_model", "backend", "source_root", "dest_root", "failed_root",
     "ltx_root", "category_dirs", "folder_version_rules",
     "exclude_names", "threshold_bytes", "history_db",
 )
@@ -106,13 +109,62 @@ def parse_below_gib_bytes(value) -> int:
     return whole
 
 
+def is_drive_local_path(path: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:/", str(path or "").strip().replace("\\", "/")))
+
+
+def _local_cmp(path: str) -> str:
+    return str(path).casefold() if os.name == "nt" else str(path)
+
+
+def is_local_path_under(path: str, root: str) -> bool:
+    p = _local_cmp(path)
+    r = _local_cmp(str(root).rstrip("/"))
+    return p == r or p.startswith(r + "/")
+
+
+def normalize_local_path(path: str, *, resolve_symlinks: bool = False) -> str:
+    """规范本机绝对路径为 posix 分隔形式（Windows 如 ``C:/...``，POSIX 如 ``/...``）。
+
+    拒绝空值、相对路径、``..`` 段、文件系统根目录和 UNC/网络路径。本地根目录应传
+    ``resolve_symlinks=True`` 先解析符号链接；业务子路径默认只做词法规范化，避免把文件
+    符号链接解析到根目录之外而丢失链接本体。
+    """
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ConfigError("本地路径不能为空或包含空字符")
+    if raw.startswith(("\\\\", "//")) or re.match(r"^\\\\[?]", raw):
+        raise ConfigError(f"本地路径不支持 UNC/网络路径：{raw}")
+    if any(seg == ".." for seg in raw.replace("\\", "/").split("/")):
+        raise ConfigError(f"本地路径不允许包含 '..' 段：{raw}")
+    p = Path(raw).expanduser()
+    if p.drive.startswith("\\\\") or not p.is_absolute():
+        raise ConfigError(f"本地路径必须是本机绝对路径（不能是 UNC 或相对路径）：{raw}")
+    if p.parent == p:
+        raise ConfigError(f"本地路径不能是文件系统根目录：{raw}")
+    try:
+        rp = p.resolve(strict=False) if resolve_symlinks else Path(os.path.normpath(str(p)))
+    except OSError as exc:
+        raise ConfigError(f"本地路径解析失败（{type(exc).__name__}）：{raw}") from exc
+    s = rp.as_posix()
+    if re.match(r"^[a-z]:/", s):
+        s = s[0].upper() + s[1:]
+    if s != "/" and not re.match(r"^[A-Za-z]:/$", s):
+        s = s.rstrip("/")
+    if s == "/" or re.match(r"^[A-Za-z]:/$", s):
+        raise ConfigError(f"本地路径不能是文件系统根目录：{s}")
+    return s
+
+
 def normalize_folder_pattern(raw) -> str:
-    """规范化文件夹规则模式：保留绝对路径前导 `/`，去掉相对路径首尾 `/`。"""
+    """规范化文件夹规则模式：保留绝对路径前导 `/` 或盘符，去掉相对路径首尾 `/`。"""
     s = str(raw or "").strip().replace("\\", "/")
     if not s:
         return ""
     if s in ("*", "."):
         return s
+    if is_drive_local_path(s):
+        return normalize_local_path(s)
     if s.startswith("/"):
         return "/" + s.strip("/")
     return s.strip("/")
@@ -123,21 +175,24 @@ def folder_rule_match_keys(pattern: str, source_root: str, temp_root: str) -> se
     pat = normalize_folder_pattern(pattern)
     if not pat or pat in ("*", "."):
         return {pat.casefold()}
-    if pat.startswith("/"):
+    if pat.startswith("/") or is_drive_local_path(pat):
         keys: set[str] = {"abs:" + pat.casefold()}
         try:
-            p = norm_path(pat).strip("/")
-            sr = norm_path(source_root or temp_root).strip("/")
-            tr = norm_path(temp_root or source_root).strip("/")
+            p = (normalize_local_path(pat) if is_drive_local_path(pat) else norm_path(pat))
+            p_cmp = _local_cmp(p).strip("/") if is_drive_local_path(p) else p.strip("/")
+            sr_raw = norm_path(source_root or temp_root)
+            tr_raw = norm_path(temp_root or source_root)
+            sr = _local_cmp(sr_raw).strip("/")
+            tr = _local_cmp(tr_raw).strip("/")
         except ConfigError:
             return keys
         for root in (sr, tr):
             if not root:
                 continue
-            if p == root:
+            if p_cmp == root:
                 keys.add("rel:*")
-            elif p.startswith(root + "/"):
-                keys.add("rel:" + p[len(root) + 1:].casefold())
+            elif p_cmp.startswith(root + "/"):
+                keys.add("rel:" + p_cmp[len(root) + 1:].casefold())
         return keys
     keys = {"rel:" + pat.casefold()}
     try:
@@ -342,6 +397,12 @@ def _drop_empty_legacy_ltx_sources(section: dict) -> None:
         section.pop(LEGACY_LTX_SOURCE_KEY, None)
 
 
+def _drop_removed_local_trash(section: dict) -> None:
+    """清理已移除的 local_trash_dir 残留（删除已改走系统回收站，不再支持自建回收目录）。"""
+    if isinstance(section, dict):
+        section.pop("local_trash_dir", None)
+
+
 def _migrate_doc(doc: dict) -> dict:
     """集中式配置迁移入口：按 config_version 分派，返回升级后的文档。
 
@@ -349,6 +410,7 @@ def _migrate_doc(doc: dict) -> dict:
       保存时由 ``_encrypt_section_tokens`` 把明文 token 加密为 token_enc 并删除明文。
     - 旧字段 ltx_source_folders 已移除：保存时清理顶层与 profiles 各段中的空值残留，
       非空残留保留并在加载校验时报错，提示迁移到 folder_version_rules。
+    - 已移除的 local_trash_dir：读取时按未知字段忽略，保存时从顶层与 profiles 清理。
     - 未来正式版新增版本时在此追加迁移分支，旧配置无需重建。
     """
     version = config_document_version(doc)
@@ -356,10 +418,12 @@ def _migrate_doc(doc: dict) -> dict:
         # v1 -> v2：令牌字段转换在保存/备份渲染阶段统一完成，避免重复加密。
         pass
     _drop_empty_legacy_ltx_sources(doc)
+    _drop_removed_local_trash(doc)
     profiles = doc.get("profiles")
     if isinstance(profiles, dict):
         for prof_data in profiles.values():
             _drop_empty_legacy_ltx_sources(prof_data)
+            _drop_removed_local_trash(prof_data)
     doc["config_version"] = CONFIG_SCHEMA_VERSION
     return doc
 
@@ -468,8 +532,12 @@ def save_config_document(path: Path, data: dict, profile: str | None = None) -> 
     return backup
 
 
-def norm_path(path: str) -> str:
-    p = "/" + str(path).strip().strip("/")
+def norm_path(path: str, *, local: bool | None = None) -> str:
+    s = str(path or "").strip()
+    use_local = is_drive_local_path(s) if local is None else bool(local)
+    if use_local:
+        return normalize_local_path(s)
+    p = "/" + s.replace("\\", "/").strip("/")
     if ".." in p.split("/"):
         raise ConfigError(f"路径不允许包含 ..：{path}")
     return p if p != "/" else "/"
@@ -501,6 +569,8 @@ def _to_bool(v, default: bool = False) -> bool:
 class Config:
     base_url: str = "http://127.0.0.1:5244"
     token: str = ""
+    # 后端：openlist（默认，网盘模式）或 local（本机原生直连，不连 OpenList）
+    backend: str = "openlist"
     temp_root: str = DEFAULT_TEMP_ROOT
     source_root: str = ""
     dest_root: str = ""
@@ -590,9 +660,50 @@ class Config:
             raise ConfigError("failed_root 不能与 source_root/dest_root 相同或互相嵌套")
         self.source_root, self.dest_root, self.failed_root = src, dst, failed
 
+    def _normalize_local_roots(self):
+        self.temp_root = ""
+        self._legacy_same_root = False
+        raw_src = str(self.source_root or "").strip()
+        raw_dst = str(self.dest_root or "").strip()
+        raw_failed = str(self.failed_root or "").strip()
+        if raw_failed.lower() in ("off", "none", "false", "0"):
+            raw_failed = ""
+        if not raw_src:
+            raise ConfigError("本地模式必须显式指定 source_root 的本机绝对路径")
+        if not raw_dst:
+            raise ConfigError("本地模式必须显式指定 dest_root 的本机绝对路径")
+        src = normalize_local_path(raw_src, resolve_symlinks=True)
+        dst = normalize_local_path(raw_dst, resolve_symlinks=True)
+        failed = normalize_local_path(raw_failed, resolve_symlinks=True) if raw_failed else ""
+        self.source_root, self.dest_root, self.failed_root = src, dst, failed
+
+        roots = [("source_root", src), ("dest_root", dst)]
+        if failed:
+            roots.append(("failed_root", failed))
+        for i in range(len(roots)):
+            la, a = roots[i]
+            for j in range(i + 1, len(roots)):
+                lb, b = roots[j]
+                ac, bc = _local_cmp(a), _local_cmp(b)
+                if ac == bc:
+                    raise ConfigError(f"{la} 与 {lb} 不能相同：{a}")
+                if ac.startswith(bc + "/") or bc.startswith(ac + "/"):
+                    raise ConfigError(f"{la} 与 {lb} 不能互相嵌套：{a} / {b}")
+
     def __post_init__(self):
-        self.base_url = str(self.base_url).rstrip("/")
-        self._normalize_roots()
+        self.backend = str(self.backend or "openlist").strip().lower()
+        if self.backend not in ("openlist", "local"):
+            raise ConfigError(f'非法的 backend：{self.backend!r}（只能是 "openlist" 或 "local"）')
+        self.base_url = str(self.base_url or "").rstrip("/")
+        if self.backend == "local":
+            self._normalize_local_roots()
+            # 本地直连永不携带或解析云盘凭据；限速与目录沉降对本地文件系统不生效
+            self.base_url = ""
+            self.token = ""
+            self.request_interval = 0.0
+            self.dir_settle_seconds = 0.0
+        else:
+            self._normalize_roots()
         self.ltx_dir_name = str(self.ltx_dir_name).strip("/")
         if not self.ltx_dir_name or "/" in self.ltx_dir_name:
             raise ConfigError("ltx_dir_name 非法")
@@ -622,6 +733,9 @@ class Config:
         self.workers = max(1, min(4, _to_int(self.workers, DEFAULT_WORKERS)))
         self.max_retries = max(1, _to_int(self.max_retries, 5))
         self.dir_settle_seconds = max(0.0, min(60.0, _to_float(self.dir_settle_seconds, DEFAULT_DIR_SETTLE_SECONDS)))
+        if self.backend == "local":
+            self.request_interval = 0.0
+            self.dir_settle_seconds = 0.0
         hdb = str(self.history_db or "").strip()
         if hdb.lower() in ("off", "none", "false", "0"):
             hdb = ""
@@ -675,6 +789,8 @@ class Config:
     def default_runs_dir(self) -> Path:
         if self.runs_dir:
             return Path(self.runs_dir)
+        if self.backend == "local":
+            return Path(DEFAULT_LOCAL_RUNS_DIR)
         return Path(__file__).resolve().parent.parent / "runs"
 
     def allowed_roots(self) -> list[str]:
@@ -691,21 +807,25 @@ class Config:
         return {f"{root}/{name}" for root in roots for name in self.exclude_names}
 
     def assert_under_temp(self, path: str) -> str:
-        p = norm_path(path)
-        if not any(p == root or p.startswith(root + "/") for root in self.allowed_roots()):
+        p = normalize_local_path(path) if self.backend == "local" else norm_path(path)
+        pc = _local_cmp(p)
+        if not any(pc == _local_cmp(root) or pc.startswith(_local_cmp(root) + "/") for root in self.allowed_roots()):
             raise ConfigError(f"拒绝访问配置目录（source_root/dest_root/failed_root）之外的路径：{path}")
         for ex in self.excluded_paths():
-            if p == ex or p.startswith(ex + "/"):
+            exc = _local_cmp(ex)
+            if pc == exc or pc.startswith(exc + "/"):
                 raise ConfigError(f"拒绝访问排除目录：{path}")
         return p
 
     def is_excluded(self, path: str) -> bool:
-        p = norm_path(path)
-        return any(p == ex or p.startswith(ex + "/") for ex in self.excluded_paths())
+        p = normalize_local_path(path) if self.backend == "local" else norm_path(path)
+        pc = _local_cmp(p)
+        return any(pc == _local_cmp(ex) or pc.startswith(_local_cmp(ex) + "/") for ex in self.excluded_paths())
 
     def to_public_dict(self) -> dict:
         return {
             "naming_model": NAMING_MODEL,
+            "backend": self.backend,
             "base_url": self.base_url,
             "temp_root": self.temp_root,
             "source_root": self.source_root,
@@ -768,12 +888,18 @@ class Config:
             raw = merged
         _reject_legacy_ltx_sources(raw)
 
+        backend_value = str(raw.get("backend", "openlist") or "openlist").strip().lower()
+        if backend_value not in ("openlist", "local"):
+            raise ConfigError(f'非法的 backend：{backend_value!r}（只能是 "openlist" 或 "local"）')
+        is_local = backend_value == "local"
+
         # 令牌解析优先级：OPENLIST_TOKEN（use_env=True 时）→ token_enc 解密 → 旧格式明文 token → 空
+        # 本地直连模式不读取、不解密、不使用任何 OpenList 令牌。
         token_value = ""
-        env_token = os.environ.get("OPENLIST_TOKEN", "") if use_env else ""
-        if env_token:
+        env_token = (os.environ.get("OPENLIST_TOKEN", "") if use_env else "") if not is_local else ""
+        if not is_local and env_token:
             token_value = env_token
-        else:
+        elif not is_local:
             token_enc = raw.get("token_enc")
             plain_token = raw.get("token")
             if isinstance(token_enc, str) and token_enc:
@@ -838,8 +964,9 @@ class Config:
         rules_raw = env_first("MDX_FOLDER_VERSION_RULES") or pick("folder_version_rules", default=[])
 
         cfg = cls(
-            base_url=pick("base_url", "url", default=(os.environ.get("OPENLIST_URL", "") if use_env else "") or "http://127.0.0.1:5244"),
+            base_url=("" if is_local else pick("base_url", "url", default=(os.environ.get("OPENLIST_URL", "") if use_env else "") or "http://127.0.0.1:5244")),
             token=token_value,
+            backend=backend_value,
             temp_root=pick("temp_root", default=env_first("MDX_TEMP_ROOT", "FH_TEMP_ROOT", "LTX_TEMP_ROOT") or DEFAULT_TEMP_ROOT),
             source_root=pick("source_root", default=env_first("MDX_SOURCE_ROOT", "FH_SOURCE_ROOT", "LTX_SOURCE_ROOT")),
             dest_root=pick("dest_root", default=env_first("MDX_DEST_ROOT", "FH_DEST_ROOT", "LTX_DEST_ROOT")),
@@ -852,10 +979,10 @@ class Config:
             request_interval=_to_float(env_first("MDX_REQUEST_INTERVAL", "FH_REQUEST_INTERVAL", "LTX_REQUEST_INTERVAL") or pick("request_interval", default=DEFAULT_REQUEST_INTERVAL), DEFAULT_REQUEST_INTERVAL),
             workers=_to_int(env_first("MDX_WORKERS", "FH_WORKERS", "LTX_WORKERS") or pick("workers", default=DEFAULT_WORKERS), DEFAULT_WORKERS),
             max_retries=pick("max_retries", default=5),
-            runs_dir=pick("runs_dir", default=""),
+            runs_dir=pick("runs_dir", default=(DEFAULT_LOCAL_RUNS_DIR if is_local else "")),
             dir_settle_seconds=_to_float(env_first("MDX_DIR_SETTLE_SECONDS", "FH_DIR_SETTLE_SECONDS") or pick("dir_settle_seconds", default=DEFAULT_DIR_SETTLE_SECONDS), DEFAULT_DIR_SETTLE_SECONDS),
-            history_db=env_first("MDX_HISTORY_DB", "FH_HISTORY_DB") or pick_path_or_off(
-                "history_db", default=DEFAULT_HISTORY_DB
+            history_db=(env_first("MDX_HISTORY_DB", "FH_HISTORY_DB") if not is_local else "") or pick_path_or_off(
+                "history_db", default=(DEFAULT_LOCAL_HISTORY_DB if is_local else DEFAULT_HISTORY_DB)
             ),
             probe_specs=_to_bool(env_first("MDX_PROBE_SPECS", "FH_PROBE_SPECS") or pick("probe_specs", default=True), True),
             ffprobe_path=env_first("MDX_FFPROBE", "FFPROBE_PATH") or pick(
@@ -865,9 +992,9 @@ class Config:
             probe_timeout_seconds=_to_float(env_first("MDX_PROBE_TIMEOUT", "FH_PROBE_TIMEOUT") or pick(
                 "probe_timeout_seconds", default=DEFAULT_PROBE_TIMEOUT_SECONDS
             ), DEFAULT_PROBE_TIMEOUT_SECONDS),
-            spec_cache=env_first("MDX_SPEC_CACHE", "FH_SPEC_CACHE") or pick_path_or_off(
-                "spec_cache", default=DEFAULT_SPEC_CACHE
-            ),
+            spec_cache=((env_first("MDX_SPEC_CACHE", "FH_SPEC_CACHE") if not is_local else "") or pick_path_or_off(
+                "spec_cache", default=(DEFAULT_LOCAL_SPEC_CACHE if is_local else DEFAULT_SPEC_CACHE)
+            )),
             report_retention=_to_int(
                 env_first("MDX_REPORT_RETENTION") or pick("report_retention", default=DEFAULT_REPORT_RETENTION),
                 DEFAULT_REPORT_RETENTION,
@@ -881,8 +1008,9 @@ class Config:
             profile=prof,
         )
         # 环境变量显式覆盖（纯文档校验时跳过，避免环境变量掩盖刚保存文件的问题）
+        # 本地模式忽略所有 OPENLIST_* 与云盘路径环境变量，防止网盘环境串入本地目录
         roots_overridden = False
-        if use_env:
+        if use_env and not is_local:
             if os.environ.get("OPENLIST_URL"):
                 cfg.base_url = os.environ["OPENLIST_URL"].rstrip("/")
             if os.environ.get("OPENLIST_TOKEN") is not None and os.environ.get("OPENLIST_TOKEN") != "":

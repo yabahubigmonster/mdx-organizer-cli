@@ -22,8 +22,7 @@ def _selftest_isolation_ok(home: Path) -> bool:
         "TGTODRIVE_STRM_SYNC",
     ))
     return (home_ok and os.environ.get("HOME") == str(home) and cleared
-            and config_module.DEFAULT_HISTORY_DB == expected["DEFAULT_HISTORY_DB"]
-            and config_module.DEFAULT_SPEC_CACHE == expected["DEFAULT_SPEC_CACHE"])
+            and all(getattr(config_module, k, None) == v for k, v in expected.items()))
 
 
 def run_selftest() -> int:
@@ -55,6 +54,7 @@ def _run_selftest_in(home: Path) -> int:
         _run_subtitle_carryover_test,
     )
     from .cases_history_extra import _run_history_cli_test, _run_history_extra_test
+    from .cases_local_mode import _run_local_mode_test
     from .cases_locking_scanner import _run_locking_test, _run_scanner_test
     from .cases_naming import _run_naming_cases_test
     from .cases_number_normalize import _run_number_normalize_test
@@ -171,6 +171,7 @@ def _run_selftest_in(home: Path) -> int:
         _run_threshold_plan_test,
         _run_threshold_cli_test,
         _run_task_summary_test,
+        _run_local_mode_test,
     )
     from .. import config as _config_module
 

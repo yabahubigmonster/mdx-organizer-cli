@@ -222,9 +222,9 @@ def _run_path_category_plan_test(check):
           f"待回收番号清单异常: {plan['trash_numbered_videos']}")
     check(s.get("replacement_count") == 1 and len(plan.get("replaced_numbered_videos") or []) == 1,
           f"旧档替换汇总异常: {s.get('replacement_count')}")
-    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 17
-          and PLAN_VERSION == 17 and "ltx_source_folders" not in plan,
-          "计划应标记 plan_version=17 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
+    check(plan.get("naming_model") == "mdx-standard-v1" and plan.get("plan_version") == 18
+          and PLAN_VERSION == 18 and "ltx_source_folders" not in plan,
+          "计划应标记 plan_version=18 与 naming_model=mdx-standard-v1，且不再含旧字段 ltx_source_folders")
     from ..executor import validate_plan_compatibility
     from ..openlist import FatalAbort
     try:

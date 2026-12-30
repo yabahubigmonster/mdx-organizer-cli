@@ -8,7 +8,11 @@ from pathlib import Path
 
 HOME_ENV_KEYS = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
 ENV_PREFIXES = ("MDX_", "FH_", "LTX_", "OPENLIST_", "TGTODRIVE_")
-DEFAULT_PATH_CONSTANTS = ("DEFAULT_HISTORY_DB", "DEFAULT_SPEC_CACHE")
+DEFAULT_PATH_CONSTANTS = (
+    "DEFAULT_HISTORY_DB", "DEFAULT_SPEC_CACHE",
+    "DEFAULT_LOCAL_HISTORY_DB", "DEFAULT_LOCAL_SPEC_CACHE",
+    "DEFAULT_LOCAL_RUNS_DIR",
+)
 
 
 def home_default_constants(home: Path) -> dict[str, str]:
@@ -17,13 +21,16 @@ def home_default_constants(home: Path) -> dict[str, str]:
     return {
         "DEFAULT_HISTORY_DB": str(base / "mdx_history.sqlite3"),
         "DEFAULT_SPEC_CACHE": str(base / "spec_cache.json"),
+        "DEFAULT_LOCAL_HISTORY_DB": str(base / "mdx_history_local.sqlite3"),
+        "DEFAULT_LOCAL_SPEC_CACHE": str(base / "spec_cache_local.json"),
+        "DEFAULT_LOCAL_RUNS_DIR": str(Path(home) / "runs-local"),
     }
 
 
 @contextlib.contextmanager
 def isolated_home_env(home: Path):
-    """临时 HOME/USERPROFILE（Windows 含 HOMEDRIVE/HOMEPATH）并清空配置相关环境变量，结束后完整还原。"""
-    managed = list(HOME_ENV_KEYS)
+    """临时 HOME/USERPROFILE（Windows 含 HOMEDRIVE/HOMEPATH）并重定向 XDG_DATA_HOME、清空配置相关环境变量。"""
+    managed = list(HOME_ENV_KEYS) + ["XDG_DATA_HOME"]
     for key in os.environ:
         if key.startswith(ENV_PREFIXES) and key not in managed:
             managed.append(key)
@@ -34,6 +41,7 @@ def isolated_home_env(home: Path):
                 os.environ.pop(key, None)
         os.environ["HOME"] = str(home)
         os.environ["USERPROFILE"] = str(home)
+        os.environ["XDG_DATA_HOME"] = str(Path(home) / ".local" / "share")
         drive, tail = os.path.splitdrive(str(home))
         if os.name == "nt" and drive:
             os.environ["HOMEDRIVE"] = drive

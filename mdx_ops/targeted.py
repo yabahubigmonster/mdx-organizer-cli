@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import CATEGORY_DIRS, Config, ConfigError
-from .history import _sqlite_backup_snapshot, _unique_db_backup
+from .history import _sqlite_backup_snapshot, _unique_db_backup, verify_history_backend_path
 from .naming import (
     SUBTITLE_EXTS,
     VIDEO_EXTS,
@@ -40,7 +40,11 @@ def _history_file(cfg: Config, history_db: str | None = None) -> Path | None:
     if not raw or raw.lower() in ("off", "none", "false", "0") or raw == ":memory:":
         return None
     path = Path(raw).expanduser()
-    return path if path.exists() else None
+    if path.exists():
+        if path.is_file():
+            verify_history_backend_path(path, getattr(cfg, "backend", "openlist"))
+        return path
+    return None
 
 
 def _file_kind(name: str) -> str:
@@ -234,7 +238,7 @@ def find_by_number(
         except Exception as exc:
             files, dirs, root_exists = [], [], False
             scan_errors = [
-                "云盘扫描失败：" + scrub_secrets(str(exc), secrets=secrets)
+                "目录扫描失败：" + scrub_secrets(str(exc), secrets=secrets)
             ]
         errors.extend(scan_errors)
         if not root_exists and not scan_errors:

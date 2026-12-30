@@ -1,6 +1,6 @@
 """归档计划生成（纯逻辑，不联网）。
 
-2026-12-30 规则（1.9.2-beta.1 / plan_version=17）：
+2026-12-30 规则（1.10.0-beta.1 / plan_version=18）：
 - 固定广告小视频剔除：任何视频文件小于固定常量 AD_VIDEO_MAX_BYTES（50 MiB，不可配置、
   不可关闭）时直接 action=trash / reason=below_ad_threshold 走回收站剔除，判定优先级最高，
   覆盖假番号/失败前缀/本应 hold/无番号等全部视频，不进入归档/识别失败/同号择优/历史库查询/
@@ -103,11 +103,14 @@ def _match_folder_version_rule(file_path: str, rel_path: str, rules: list[dict] 
         score = None
         if pattern in ("*", "."):
             score = 0
-        elif pattern.startswith("/"):
-            norm = "/" + pattern.strip("/")
-            if path == norm or path.startswith(norm + "/"):
-                if source_root and (norm == source_root or norm.startswith(source_root + "/")):
-                    folder_rel = norm[len(source_root) + 1:] if norm.startswith(source_root + "/") else ""
+        elif pattern.startswith("/") or config_module.is_drive_local_path(pattern):
+            norm = ("/" + pattern.strip("/")) if pattern.startswith("/") else pattern.rstrip("/")
+            path_cmp = config_module._local_cmp(path)
+            norm_cmp = config_module._local_cmp(norm)
+            src_cmp = config_module._local_cmp(source_root)
+            if path_cmp == norm_cmp or path_cmp.startswith(norm_cmp + "/"):
+                if source_root and (norm_cmp == src_cmp or norm_cmp.startswith(src_cmp + "/")):
+                    folder_rel = norm[len(source_root) + 1:] if norm_cmp.startswith(src_cmp + "/") else ""
                 else:
                     folder_rel = norm.strip("/")
                 score = len(folder_rel.split("/")) * 1000 + len(folder_rel) if folder_rel else 1
@@ -178,9 +181,9 @@ def folder_rule_for_dir(dir_path: str, rules: list[dict] | list[str],
         score = None
         if pattern in ("*", "."):
             score = 0
-        elif pattern.startswith("/"):
-            norm = "/" + pattern.strip("/")
-            if path == norm:
+        elif pattern.startswith("/") or config_module.is_drive_local_path(pattern):
+            norm = ("/" + pattern.strip("/")) if pattern.startswith("/") else pattern.rstrip("/")
+            if config_module._local_cmp(path) == config_module._local_cmp(norm):
                 score = len(norm.strip("/").split("/")) * 1000 + len(norm.strip("/"))
         else:
             f = pattern.strip("/")

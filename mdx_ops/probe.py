@@ -709,7 +709,31 @@ def _which(name: str) -> str:
 
 def probe_file(client, path: str, *, ffprobe_path: str, size: int | None = None,
                timeout: float = DEFAULT_TIMEOUT_SECONDS, limits: ProbeLimits | None = None) -> dict:
-    """探测单个云盘文件（只读）。失败/超时一律返回 unknown 条目，不重试。"""
+    """探测单个文件（只读）。失败/超时一律返回 unknown 条目，不重试。
+
+    本地直连客户端直接用本机文件路径调用 ffprobe，不创建 LocalRangeProxy、
+    不做 100MB/16 次 Range 预算，也不要求 raw_url；缓存结构保持一致。
+    """
+    if getattr(client, "is_local", False):
+        local_target = ""
+        try:
+            local_target = client.local_fs_path(path)
+            data = run_ffprobe_json(ffprobe_path, local_target, float(timeout))
+            parsed = parse_ffprobe_json(data)
+            return {
+                "schema": CACHE_SCHEMA,
+                "status": "ok",
+                "error": None,
+                "probed_at": now_iso(),
+                **parsed,
+                "probe": data,
+                "transfer": {},
+            }
+        except Exception as exc:
+            msg = scrub_secrets(f"{type(exc).__name__}: {exc}", secrets=[local_target])
+            if local_target:
+                msg = msg.replace(local_target, "<local-file>")
+            return make_unknown_entry(msg)
     started = time.monotonic()
     transfer = {}
     local_url = ""

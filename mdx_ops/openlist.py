@@ -47,6 +47,8 @@ class RateLimiter:
 
 
 class OpenListClient:
+    is_local = False
+
     def __init__(self, cfg: Config):
         if not cfg.token:
             raise ConfigError("未配置 OpenList 令牌：请设置环境变量 OPENLIST_TOKEN 或在配置文件中填写 token")

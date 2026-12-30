@@ -133,7 +133,9 @@ def _validate_row(idx: int, row, root: str) -> None:
         fail("target_path 缺失或为空")
     if path != target_path:
         fail("path 与 target_path 不一致")
-    if not path.startswith(root + "/"):
+    path_cmp = path.casefold() if os.name == "nt" else path
+    root_cmp = root.casefold() if os.name == "nt" else root
+    if not path_cmp.startswith(root_cmp + "/"):
         fail(f"path 不在当前已整理目录内（应以 {root}/ 开头）")
     for field in ("name", "number", "folder_rel"):
         if not _is_nonempty_str(row.get(field)):
@@ -175,7 +177,9 @@ def load_scan_snapshot(path, dest_root, *, allow_stale=False, now=None) -> dict:
         snap_root = norm_path(str(snap_dest))
     except ConfigError as exc:
         raise ConfigError(f"扫描快照 dest_root 非法：{exc}") from exc
-    if snap_root != root:
+    if (snap_root.casefold() if os.name == "nt" else snap_root) != (
+        root.casefold() if os.name == "nt" else root
+    ):
         raise ConfigError(
             "扫描快照属于别的已整理目录（快照 dest_root 与当前配置不一致）；请重新扫描或换用对应快照"
         )

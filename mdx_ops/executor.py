@@ -1727,9 +1727,14 @@ class PlanExecutor:
                     replacement_removed_by_folder.get(frag, 0)
                     if b_item.get("is_dir") else 0
                 )
+                before_size = int(b_item.get("size") or 0)
+                if b_item.get("is_dir") and getattr(self.client, "is_local", False):
+                    # 本地目录 size 固定为 0：用移动前抓取的直接文件大小合计作适配基线
+                    bf = folder_files_before.get(frag) or {}
+                    before_size = sum(int(v.get("size") or 0) for v in bf.values() if not v.get("is_dir"))
                 if a_item is None:
                     # 本任务替换旧档后旧文件夹变空并被清理/回收：按预期接受
-                    if removed_bytes and removed_bytes == int(b_item.get("size") or 0):
+                    if removed_bytes and removed_bytes == before_size:
                         vanished_empty_replaced.add(frag)
                         continue
                     summary["errors"].append(f"既有目标条目丢失：{frag}")
@@ -1737,7 +1742,7 @@ class PlanExecutor:
                 if bool(a_item.get("is_dir")) != bool(b_item.get("is_dir")):
                     summary["errors"].append(f"既有目标条目发生变化：{frag}")
                     continue
-                exp_size = int(b_item.get("size") or 0) - removed_bytes
+                exp_size = before_size - removed_bytes
                 if int(a_item.get("size") or 0) != exp_size:
                     replaced_child_total: int | None = None
                     if removed_bytes and a_item.get("is_dir"):

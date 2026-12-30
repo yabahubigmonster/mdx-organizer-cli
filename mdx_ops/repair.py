@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import CATEGORY_DIRS, REPAIR_VERSION, Config
-from .history import HistoryDB
+from .history import HistoryDB, verify_history_backend_path
 from .naming import (
     VIDEO_EXTS,
     folder_name_for,
@@ -300,6 +300,7 @@ def build_repair_plan(client: OpenListClient, cfg: Config, history: HistoryDB | 
         "tool_version": __version__,
         "generated_at": _now_iso(),
         "dest_root": cfg.dest_root,
+        "backend": cfg.backend,
         "history_db": cfg.history_db or "",
         "counts": {
             "terminal_folders": len(folders),
@@ -377,6 +378,8 @@ def execute_repair(client: OpenListClient, cfg: Config, plan: dict, run_dir: Pat
             f"修复计划版本不兼容：repair_version={plan.get('repair_version')!r}"
             f"（当前仅支持 {REPAIR_VERSION}）；请重新生成修复预览计划"
         )
+    if "backend" in plan and str(plan.get("backend")) != cfg.backend:
+        raise FatalAbort("配置后端与修复计划不一致：请使用与预览相同的 backend，或重新生成修复预览计划")
     if cfg.dest_root != plan.get("dest_root"):
         if privacy:
             raise FatalAbort("配置目标根与计划不一致（详情已隐藏）")
@@ -421,6 +424,7 @@ def execute_repair(client: OpenListClient, cfg: Config, plan: dict, run_dir: Pat
 
     backup_path = ""
     if cfg.history_db and Path(cfg.history_db).exists():
+        verify_history_backend_path(cfg.history_db, cfg.backend)
         backup_path = str(state.get("backup_path") or "")
         if not backup_path or not Path(backup_path).exists():
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -593,7 +597,7 @@ def execute_repair(client: OpenListClient, cfg: Config, plan: dict, run_dir: Pat
             folder_map = {
                 it["folder_rel"]: f"{it['parent_rel']}/{it['new_name']}" for it in items
             }
-            hist = HistoryDB(cfg.history_db)
+            hist = HistoryDB(cfg.history_db, backend=cfg.backend)
             try:
                 history_updated = hist.relocate_folders(folder_map, cfg.dest_root)
                 history_total_after = hist.count()
@@ -607,7 +611,7 @@ def execute_repair(client: OpenListClient, cfg: Config, plan: dict, run_dir: Pat
         history_updated = int(state.get("history_updated") or 0)
         history_total_after = state.get("history_total_after")
         if cfg.history_db and Path(cfg.history_db).exists():
-            hist = HistoryDB.open_existing(cfg.history_db)
+            hist = HistoryDB.open_existing(cfg.history_db, backend=cfg.backend)
             try:
                 if hist is not None:
                     history_total_after = hist.count()
